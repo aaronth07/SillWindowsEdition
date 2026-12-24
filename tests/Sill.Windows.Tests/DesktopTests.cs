@@ -31,6 +31,7 @@ public static class DesktopTests
     public static void Run()
     {
         CheckTouch();
+        RemoteInputModifierTests.Run();
         var manyWindows = Enumerable.Range(1, 300).Select(id =>
             new DesktopWindow((uint)id, "Document", "Editor", "editor", Rectangle.Empty, id, 1)).ToArray();
         var shared = DesktopCatalog.ForSharing(manyWindows, 299, 256);

@@ -25,19 +25,18 @@ internal sealed partial class ViewerWindow
     private StackPanel textScaleRow = null!;
     private readonly ToggleSwitch controlHost = new() { Header = "Control host", IsOn = true, OnContent = "On", OffContent = "View only", MinWidth = 130 };
     private readonly ToggleSwitch reverseScroll = new() { Header = "Reverse scrolling", IsOn = false };
+    private readonly ToggleSwitch ctrlCommand = new() { Header = "Ctrl sends Command", IsOn = true };
+    private readonly ToggleSwitch ctrlWordDelete = new() { Header = "Ctrl+Backspace deletes a word", IsOn = true };
+    private readonly StackPanel macShortcuts = new() { Spacing = 8 };
     private readonly Button fullscreen = new() { Content = "Full screen", VerticalAlignment = VerticalAlignment.Bottom };
     private readonly Button hostCommandsButton = new() { VerticalAlignment = VerticalAlignment.Bottom };
     private readonly StackPanel statusActions = new() { Orientation = Orientation.Horizontal, Spacing = 2 };
     private readonly ScrollViewer statusActionsScroll = new() { HorizontalScrollMode = ScrollMode.Auto,
         HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollMode = ScrollMode.Disabled,
         VerticalScrollBarVisibility = ScrollBarVisibility.Disabled, HorizontalContentAlignment = HorizontalAlignment.Right };
-    private readonly Button stopSource = new() { Content = "Stop viewing", IsEnabled = false, VerticalAlignment = VerticalAlignment.Bottom };
+    private readonly Button sourceCommands = new() { VerticalAlignment = VerticalAlignment.Bottom };
     private readonly Button appsButton = new() { Content = "Apps", IsEnabled = false, VerticalAlignment = VerticalAlignment.Bottom };
     private readonly Button desktopButton = new() { IsEnabled = false, VerticalAlignment = VerticalAlignment.Bottom };
-    private readonly Button menusButton = new() { Content = "Host menus", IsEnabled = false };
-    private readonly Button windowButton = new() { Content = "Window", IsEnabled = false };
-    private readonly Button displaysButton = new() { Content = "Displays", IsEnabled = false };
-    private readonly Button gesturesButton = new() { Content = "Desktop actions", IsEnabled = false };
     private AppWindowPresenter? fullScreenPreviousPresenter;
     private readonly Button keyboardButton = new() { Content = "Send keys", IsEnabled = false };
     private readonly Button clipboardButton = new() { Content = "Clipboard", IsEnabled = false };
@@ -77,17 +76,21 @@ internal sealed partial class ViewerWindow
         interfaceRoot.Children.Add(connectionPanel);
 
         Grid.SetRow(localHostStatus, 3); interfaceRoot.Children.Add(localHostStatus);
+        sourceArea.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         sourceArea.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         sourceArea.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         sourceArea.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         sourceArea.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        SetToolbarIcon(hostCommandsButton, "\uEDE3", "Host menus and window actions");
-        hostCommandsButton.Content = CreateHostMenuIcon();
-        hostCommandsButton.Flyout = BuildHostCommandsFlyout();
-        sourceArea.Children.Add(sources);
-        Grid.SetColumn(previewToggle, 1); sourceArea.Children.Add(previewToggle);
-        Grid.SetColumn(appsButton, 2); sourceArea.Children.Add(appsButton);
-        Grid.SetColumn(desktopButton, 3); sourceArea.Children.Add(desktopButton);
+        SetToolbarIcon(hostCommandsButton, CreateHostMenuIcon(), "Host menus");
+        hostCommandsButton.Flyout = BuildMenusFlyout();
+        SetToolbarIcon(sourceCommands, "\uE712", "Window actions");
+        sourceCommands.Flyout = BuildSourceActionsFlyout();
+        sources.ContextFlyout = BuildSourceActionsFlyout();
+        sourceArea.Children.Add(previewToggle);
+        Grid.SetColumn(sources, 1); sourceArea.Children.Add(sources);
+        Grid.SetColumn(sourceCommands, 2); sourceArea.Children.Add(sourceCommands);
+        Grid.SetColumn(appsButton, 3); sourceArea.Children.Add(appsButton);
+        Grid.SetColumn(desktopButton, 4); sourceArea.Children.Add(desktopButton);
         SetToolbarIcon(appsButton, "\uE8A9", "Apps");
         SetToolbarIcon(desktopButton, "\uE7F4", "Show desktop");
         desktopButton.Click += (_, _) => SwitchDesktop();
@@ -97,22 +100,21 @@ internal sealed partial class ViewerWindow
         SetToolbarIcon(endSession, "\uF3B1", "Disconnect");
         endSession.Style = (Style)Application.Current.Resources["DisconnectButtonStyle"];
         viewingToolbar.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-        for (int i = 0; i < 5; i++) viewingToolbar.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        for (int i = 0; i < 4; i++) viewingToolbar.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         viewingToolbar.Children.Add(sourceArea);
-        Grid.SetColumn(toolsButton, 1); viewingToolbar.Children.Add(toolsButton);
-        Grid.SetColumn(settingsButton, 2); viewingToolbar.Children.Add(settingsButton);
+        Grid.SetColumn(settingsButton, 1); viewingToolbar.Children.Add(settingsButton);
         var divider = new Border { Width = 1, Height = 20, Margin = new Thickness(2, 0, 2, 6),
             VerticalAlignment = VerticalAlignment.Bottom, Style = (Style)Application.Current.Resources["ToolbarDividerStyle"] };
-        Grid.SetColumn(divider, 3); viewingToolbar.Children.Add(divider);
-        Grid.SetColumn(hostCommandsButton, 4); viewingToolbar.Children.Add(hostCommandsButton);
-        Grid.SetColumn(endSession, 5); viewingToolbar.Children.Add(endSession);
+        Grid.SetColumn(divider, 2); viewingToolbar.Children.Add(divider);
+        Grid.SetColumn(hostCommandsButton, 3); viewingToolbar.Children.Add(hostCommandsButton);
+        Grid.SetColumn(endSession, 4); viewingToolbar.Children.Add(endSession);
         viewingToolbar.RowDefinitions.Add(new() { Height = GridLength.Auto });
         viewingToolbar.RowDefinitions.Add(new() { Height = GridLength.Auto });
         viewingToolbar.SizeChanged += (_, e) =>
         {
             bool stacked = e.NewSize.Width < 436;
             if ((Grid.GetRow(endSession) == 1) == stacked) return;
-            Grid.SetColumnSpan(sourceArea, stacked ? 6 : 1);
+            Grid.SetColumnSpan(sourceArea, stacked ? 5 : 1);
             viewingToolbar.RowSpacing = stacked ? 4 : 0;
             foreach (FrameworkElement child in viewingToolbar.Children)
                 if (child != sourceArea) Grid.SetRow(child, stacked ? 1 : 0);
@@ -127,11 +129,12 @@ internal sealed partial class ViewerWindow
         var video = new Grid { Style = (Style)Application.Current.Resources["ViewerCanvasStyle"] };
         emptyTitle.Style = (Style)Application.Current.Resources["ViewerPrimaryText"];
         emptyDetail.Style = (Style)Application.Current.Resources["ViewerSecondaryText"];
-        video.Children.Add(picture);
         seamlessPicture.Background = seamlessPictureBrush;
-        video.Children.Add(seamlessPicture);
-        video.Children.Add(hdrPanel);
-        video.Children.Add(scaledPicturePanel);
+        pictureLayer.Children.Add(picture);
+        pictureLayer.Children.Add(seamlessPicture);
+        pictureLayer.Children.Add(hdrPanel);
+        pictureLayer.Children.Add(scaledPicturePanel);
+        video.Children.Add(pictureLayer);
         scaledPicturePanel.CompositionScaleChanged += (_, _) =>
         {
             if (windowClosed || !UsesCustomScaling || presenting) return;
@@ -165,7 +168,7 @@ internal sealed partial class ViewerWindow
         Grid.SetRow(exitFullScreen, 5); interfaceRoot.Children.Add(exitFullScreen);
         Grid.SetRow(recordingStopOverlay, 5); interfaceRoot.Children.Add(recordingStopOverlay);
         exitFullScreen.Click += (_, _) => ToggleFullScreen();
-        var footer = new Grid { ColumnSpacing = 8, Margin = new Thickness(12, 3, 12, 5) };
+        var footer = new Grid { ColumnSpacing = 8, Margin = new Thickness(12, 8, 12, 8) };
         footer.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         footer.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         footer.RowDefinitions.Add(new() { Height = GridLength.Auto });
@@ -181,12 +184,22 @@ internal sealed partial class ViewerWindow
         SetToolbarIcon(fullscreen, "\uE740", "Full screen");
         // The stop button stays reachable while the viewer's settings page is open.
         Grid.SetColumn(recordingStopStatus, 1); footer.Children.Add(recordingStopStatus);
-        foreach (var action in new[] { BuildTextSizeButton(), filesButton, clipboardButton, seamlessButton, compact, fullscreen }) statusActions.Children.Add(action);
+        foreach (var action in new[] { BuildTextSizeButton(), filesButton, clipboardButton, seamlessButton, toolsButton, compact, fullscreen }) statusActions.Children.Add(action);
         statusActionsScroll.Content = statusActions;
         Grid.SetColumn(statusActionsScroll, 2); footer.Children.Add(statusActionsScroll);
+        Button[] footerIcons = [filesButton, clipboardButton, toolsButton, compact, fullscreen];
         footer.SizeChanged += (_, e) =>
         {
-            bool stacked = e.NewSize.Width < 540 * Math.Max(1, status.FontSize / 14);
+            // At the minimum window width keep every command in view, including
+            // transfer and full screen. Preserve a 32 DIP target for each icon.
+            bool tight = e.NewSize.Width < 356 * Math.Max(1, status.FontSize / 14);
+            foreach (var button in footerIcons)
+            {
+                button.MinWidth = tight ? 32 : 38;
+                button.Padding = tight ? new Thickness(5, 0, 5, 0) : new Thickness(8, 0, 8, 0);
+            }
+            textSizeButton.Padding = tight ? new Thickness(3, 0, 3, 0) : new Thickness(8, 0, 8, 0);
+            bool stacked = e.NewSize.Width < 580 * Math.Max(1, status.FontSize / 14);
             Grid.SetRow(statusActionsScroll, stacked ? 1 : 0);
             Grid.SetColumn(statusActionsScroll, stacked ? 0 : 2);
             Grid.SetColumnSpan(statusActionsScroll, stacked ? 3 : 1);
@@ -199,15 +212,10 @@ internal sealed partial class ViewerWindow
         SettingsControls.OnChoiceChanged(displayMode, UpdatePictureLayout);
         fullscreen.Click += (_, _) => ToggleFullScreen();
         seamlessButton.Click += (_, _) => ToggleSeamlessMode();
-        stopSource.Click += (_, _) => RequestSource(new(SourceKind.None));
-        displaysButton.Flyout = BuildDisplaysFlyout();
-        gesturesButton.Flyout = BuildGesturesFlyout();
-        windowButton.Flyout = BuildWindowFlyout();
         keyboardButton.Flyout = BuildKeyboardFlyout();
         clipboardButton.Flyout = BuildClipboardFlyout();
         appsButton.Flyout = BuildAppsFlyout();
         openFirstApp.Flyout = appsButton.Flyout;
-        menusButton.Flyout = BuildMenusFlyout();
         viewportTimer.Tick += (_, _) => SendPendingViewport();
         interfaceRoot.PreviewKeyDown += HandleViewerShortcut;
         UpdateViewerTitleBar();
@@ -238,10 +246,13 @@ internal sealed partial class ViewerWindow
         args.Handled = true;
     }
 
-    private static void SetToolbarIcon(Button button, string glyph, string label)
+    private static void SetToolbarIcon(Button button, string glyph, string label) =>
+        SetToolbarIcon(button, new FontIcon { Glyph = glyph, FontSize = 16 }, label);
+
+    private static void SetToolbarIcon(Button button, IconElement icon, string label)
     {
         button.Style = (Style)Application.Current.Resources["SubtleButtonStyle"];
-        button.Content = new FontIcon { Glyph = glyph, FontSize = 16 };
+        button.Content = icon;
         button.MinWidth = 38;
         button.Height = 32;
         button.Padding = new Thickness(8, 0, 8, 0);
@@ -261,14 +272,25 @@ internal sealed partial class ViewerWindow
         seamlessCommandsSection = SettingsGroup("Seamless window", BuildSeamlessActions(), true, "SeamlessSectionHeader");
         seamlessCommandsSection.Visibility = Visibility.Collapsed;
         content.Children.Add(seamlessCommandsSection);
-        var controlRow = SettingsControls.SwitchRow(controlHost);
-        AutomationProperties.SetHelpText(controlHost, "Turn off to view the stream without sending input.");
-        ToolTipService.SetToolTip(controlHost, "Turn off to view without sending input");
+        var controlRow = SettingsControls.SwitchRow(controlHost, "Turn off to view the stream without sending input.");
         content.Children.Add(controlRow);
         content.Children.Add(SettingsGroup("Picture", BuildViewerPictureSettings(), headerTemplate: "PictureSectionHeader"));
+        macShortcuts.Children.Add(SettingsControls.SwitchRow(ctrlCommand,
+            "Use Ctrl for Mac Command shortcuts. Turn off to send Control. Alt always sends Option."));
+        macShortcuts.Children.Add(SettingsControls.SwitchRow(ctrlWordDelete,
+            "Send Option+Backspace on a Mac, regardless of the Ctrl setting."));
+        keyboardButton.Content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = {
+            new FontIcon { Glyph = "\uE765", FontSize = 16 },
+            new TextBlock { Text = "Send keys" },
+            new FontIcon { Glyph = "\uE70D", FontSize = 10 } } };
+        AutomationProperties.SetName(keyboardButton, "Send keys");
+        ToolTipService.SetToolTip(keyboardButton, "Send a key or shortcut to the remote app.");
         content.Children.Add(SettingsGroup("Input and sound", new StackPanel { Spacing = 8, Children = {
-            SettingsControls.SwitchRow(reverseScroll), SettingsControls.SwitchRow(penPressure), SettingsControls.SwitchRow(muteAudio),
-            SettingsNote("On a Mac, Ctrl sends Command and Alt sends Option.") } }, headerTemplate: "InputSectionHeader"));
+            macShortcuts,
+            SettingsControls.SwitchRow(reverseScroll, "Reverse the direction of scrolling sent to the host."),
+            SettingsControls.SwitchRow(penPressure, "Send pressure and tilt from a compatible pen to supported apps on the host."),
+            SettingsControls.SwitchRow(muteAudio, "Silence this viewer while other viewers keep playing sound."),
+            keyboardButton } }, headerTemplate: "InputSectionHeader"));
         content.Children.Add(BuildRecordingControls());
         viewerSettings.Click += (_, _) =>
         {
@@ -288,23 +310,13 @@ internal sealed partial class ViewerWindow
         return flyout;
     }
 
-    private Flyout BuildHostCommandsFlyout()
-    {
-        var commands = new StackPanel { Spacing = 4 };
-        foreach (var button in new[] { menusButton, windowButton, gesturesButton, keyboardButton, displaysButton, stopSource })
-        {
-            button.HorizontalAlignment = HorizontalAlignment.Stretch;
-            commands.Children.Add(button);
-        }
-        return ScrollableViewerFlyout(commands, 245);
-    }
-
     private void ToggleFullScreen()
     {
         ReleaseInput();
         ExitSeamlessMode();
         ExitCompactView();
         HideViewerFlyouts();
+        bool animate = PrepareFullScreenTransition();
         bool entering = !isFullScreen;
         try
         {
@@ -314,14 +326,22 @@ internal sealed partial class ViewerWindow
         }
         catch (Exception error) when (error is System.Runtime.InteropServices.COMException or InvalidOperationException or ArgumentException)
         { status.Text = "Windows could not change the full screen mode."; return; }
-        isFullScreen = entering;
         if (!entering) fullScreenPreviousPresenter = null;
+        ApplyFullScreenLayout(entering);
+        UpdateViewerTitleBar();
+        ScheduleViewport();
+        if (animate) PlayFullScreenTransition();
+    }
+
+    private void ApplyFullScreenLayout(bool entering)
+    {
+        isFullScreen = entering;
         if (isFullScreen && pictureScroll.Parent is Border pictureBorder)
         {
             fullScreenControls = interfaceRoot.Children.Where(child => child != pictureBorder && child != exitFullScreen && child != fileCard && child != recordingStopOverlay).ToDictionary(child => child, child => child.Visibility);
             foreach (var child in fullScreenControls.Keys) child.Visibility = Visibility.Collapsed;
             interfaceRoot.Padding = new Thickness(0); interfaceRoot.RowSpacing = 0;
-            canvasBorder.Margin = new Thickness(0); canvasBorder.BorderThickness = new Thickness(0); canvasBorder.CornerRadius = new CornerRadius(0);
+            ApplyCanvasChrome();
             exitFullScreen.Visibility = Visibility.Visible;
             stage.Focus(FocusState.Programmatic);
         }
@@ -334,8 +354,7 @@ internal sealed partial class ViewerWindow
             ApplyCanvasChrome();
             toolsButton.Focus(FocusState.Programmatic);
         }
-        UpdateViewerTitleBar();
-        ScheduleViewport();
+        UpdateRecordingControls();
     }
 
     private void UpdateDiagnostics()
@@ -388,22 +407,21 @@ internal sealed partial class ViewerWindow
         RefreshPenControls();
         UpdateTextSizeControls();
         refreshStreamControls?.Invoke();
+        macShortcuts.Visibility = WindowsHost ? Visibility.Collapsed : Visibility.Visible;
         UpdateFileControls();
         UpdateWindowCornerMasks();
         UpdateRemoteCursorPosition();
         bool available = outbound is not null && currentCatalog is not null && !locked;
-        stopSource.IsEnabled = available && (suspendedSeamlessWindow is not null || sources.SelectedItem is SourceRow { Source.Kind: not SourceKind.None });
+        UpdateSourceActions(available);
         appsButton.IsEnabled = available && controlHost.IsOn && availableApps.Length > 0;
-        menusButton.IsEnabled = available && controlHost.IsOn;
-        displaysButton.IsEnabled = available && displayCount > 1;
         UpdateDesktopButton(available);
         openFirstApp.Visibility = appsButton.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
         viewDesktop.IsEnabled = desktopButton.IsEnabled;
-        gesturesButton.IsEnabled = available && controlHost.IsOn && currentCatalog?.Gestures >= 1;
-        windowButton.IsEnabled = available && controlHost.IsOn && sources.SelectedItem is SourceRow { Source.Kind: SourceKind.Window };
         keyboardButton.IsEnabled = available && controlHost.IsOn;
+        keyboardButton.Visibility = keyboardButton.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
         clipboardButton.IsEnabled = available && currentCatalog?.Clipboard >= 1;
-        hostCommandsButton.IsEnabled = available;
+        hostCommandsButton.IsEnabled = available && controlHost.IsOn;
+        if (!hostCommandsButton.IsEnabled) hostCommandsButton.Flyout?.Hide();
         textScale.IsEnabled = available && sources.SelectedItem is SourceRow { Source.Kind: SourceKind.Window };
         textSizeButton.IsEnabled = textScale.IsEnabled;
         if (!textSizeButton.IsEnabled) textSizeButton.Flyout?.Hide();
@@ -437,10 +455,11 @@ internal sealed partial class ViewerWindow
     {
         RestoreRegularView(); ClearWindowPreviews();
         currentCatalog = null; catalogReceived = false; viewportTimer.Stop(); viewportSchedule.Reset(); hostUsesVirtualWindow = false;
-        availableApps = []; receivedClipboard = null; menuState = null; pendingMenu = null;
+        availableApps = []; receivedClipboard = null;
         ResetRemoteControls();
         outgoingClipboard.Text = ""; copyReceivedClipboard.IsEnabled = false;
-        foreach (var button in new[] { appsButton, menusButton, windowButton, keyboardButton, gesturesButton, displaysButton, clipboardButton, filesButton }) button.Flyout?.Hide();
+        HideSourceActions();
+        foreach (var button in new[] { appsButton, hostCommandsButton, keyboardButton, clipboardButton, filesButton }) button.Flyout?.Hide();
         roundTripMilliseconds = null;
         UpdateDiagnostics();
         UpdatePictureLayout(); UpdateSessionControls();
@@ -524,45 +543,158 @@ internal sealed partial class ViewerWindow
         return flyout;
     }
 
-    private MenuFlyout BuildGesturesFlyout()
+    private readonly Button seamlessSourceCommands = new();
+    private SourceChoice? openActionSource;
+    private bool CanStopViewing => suspendedSeamlessWindow is not null ||
+        sources.SelectedItem is SourceRow { Source.Kind: not SourceKind.None };
+
+    private void StopViewing()
     {
-        var flyout = ViewerMenuFlyout();
-        foreach (var (title, gesture) in new[] { ("Mission Control", "swipeUp"), ("App windows", "swipeDown"), ("Previous desktop", "swipeRight"), ("Next desktop", "swipeLeft"), ("Show desktop", "spread"), ("Launchpad", "pinch") })
-        {
-            var item = new MenuFlyoutItem { Text = title };
-            flyout.Opening += (_, _) =>
-            {
-                bool windows = currentCatalog?.EffectiveMacFeatures is { IsWindowsHost: true };
-                item.Text = windows ? gesture switch { "swipeUp" => "Task view", "pinch" => "Start menu", _ => title } : title;
-                item.Visibility = windows && gesture == "swipeDown" ? Visibility.Collapsed : Visibility.Visible;
-            };
-            item.Click += (_, _) => { if (locked || outbound is null || !controlHost.IsOn || (currentCatalog?.Gestures ?? 0) < 1) return; ReleaseInput(); Send(MessageKind.Gesture, new { gesture, fingers = 3 }); };
-            flyout.Items.Add(item);
-        }
-        return flyout;
+        if (locked || outbound is null || !CanStopViewing) return;
+        viewerToolsFlyout?.Hide();
+        RequestSource(new(SourceKind.None));
     }
 
-    private MenuFlyout BuildWindowFlyout()
+    private void HideSourceActions()
     {
-        var flyout = ViewerMenuFlyout();
-        foreach (var (title, action) in new[] { ("Minimize", "minimize"), ("Toggle host window full screen", "fullScreen"), ("Close window", "close") })
+        sourceCommands.Flyout?.Hide();
+        seamlessSourceCommands.Flyout?.Hide();
+        sources.ContextFlyout?.Hide();
+        desktopButton.ContextFlyout?.Hide();
+        openActionSource = null;
+    }
+
+    private void UpdateSourceActions(bool available)
+    {
+        var active = currentCatalog is { } current ? SourceChoice.Parse(current.Active) : null;
+        if (!available || openActionSource is { } previous && previous != active) HideSourceActions();
+        bool enabled = available && (CanStopViewing || (controlHost.IsOn && currentCatalog?.Gestures >= 1));
+        string label = active?.Kind == SourceKind.Window || suspendedSeamlessWindow is not null
+            ? "Window actions" : "Desktop actions";
+        Update(sourceCommands);
+        Update(seamlessSourceCommands);
+        void Update(Button button)
         {
-            var item = new MenuFlyoutItem { Text = title };
-            item.Click += (_, _) => { if (!locked && controlHost.IsOn && outbound is not null && sources.SelectedItem is SourceRow { Source.Kind: SourceKind.Window } row) { ReleaseInput(); Send(MessageKind.WindowCommand, new { id = row.Source.Id, action }); } };
-            flyout.Items.Add(item);
+            button.IsEnabled = enabled;
+            button.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
+            if (AutomationProperties.GetName(button) == label) return;
+            AutomationProperties.SetName(button, label);
+            ToolTipService.SetToolTip(button, label);
         }
-        return flyout;
+    }
+
+    private MenuFlyout BuildSourceActionsFlyout()
+    {
+        var menu = ViewerMenuFlyout();
+        menu.Opening += (_, _) => PopulateSourceActions(menu);
+        return menu;
+    }
+
+    private static MenuFlyoutItem CommandItem(string title, Action command, string? icon = null)
+    {
+        var item = new MenuFlyoutItem { Text = title };
+        if (icon != null) item.Icon = new FontIcon { Glyph = icon };
+        item.Click += (_, _) => command();
+        return item;
+    }
+
+    private void PopulateSourceActions(MenuFlyout menu)
+    {
+        menu.Items.Clear();
+        if (locked || outbound is null || currentCatalog is not { } catalog) return;
+        var selected = SourceChoice.Parse(catalog.Active) ?? default;
+        var paused = suspendedSeamlessWindow;
+        openActionSource = selected;
+        var connection = outbound;
+        // A host can change its active window while a flyout is open. A delayed
+        // command must never be applied to the newly selected app.
+        bool StillCurrent()
+        {
+            var next = Volatile.Read(ref latestCatalog);
+            return !locked && ReferenceEquals(connection, outbound) && paused == suspendedSeamlessWindow &&
+                currentCatalog is { AllowsInput: true } c && (SourceChoice.Parse(c.Active) ?? default) == selected &&
+                (next is null || (next.AllowsInput && (SourceChoice.Parse(next.Active) ?? default) == selected));
+        }
+
+        bool window = selected.Kind == SourceKind.Window && controlHost.IsOn &&
+            sources.SelectedItem is SourceRow current && current.Source == selected;
+        if (window)
+        {
+            foreach (var (text, action, glyph) in new[] { ("Minimize on host", "minimize", "\uE921"),
+                ("Full screen on host", "fullScreen", "\uE740"), ("Close window on host", "close", "\uE8BB") })
+            {
+                menu.Items.Add(CommandItem(text, () =>
+                {
+                    if (!StillCurrent() || !controlHost.IsOn || sources.SelectedItem is not SourceRow row ||
+                        row.Source != selected || currentCatalog?.Windows?.Any(w => w.Id == selected.Id) != true) return;
+                    ReleaseInput();
+                    Send(MessageKind.WindowCommand, new { id = selected.Id, action });
+                }, glyph));
+            }
+        }
+        if (controlHost.IsOn && catalog.Gestures >= 1)
+        {
+            var items = menu.Items;
+            if (window)
+            {
+                var desktop = new MenuFlyoutSubItem { Text = "Desktop actions", Icon = new FontIcon { Glyph = "\uE7F4" } };
+                menu.Items.Add(new MenuFlyoutSeparator());
+                menu.Items.Add(desktop);
+                items = desktop.Items;
+            }
+            foreach (var (title, gesture) in new[] { (WindowsHost ? "Task view" : "Mission Control", "swipeUp"),
+                ("App windows", "swipeDown"), ("Previous desktop", "swipeRight"), ("Next desktop", "swipeLeft"),
+                ("Show desktop", "spread"), (WindowsHost ? "Start menu" : "Launchpad", "pinch") })
+            {
+                if (WindowsHost && gesture == "swipeDown") continue;
+                items.Add(CommandItem(title, () =>
+                {
+                    if (!StillCurrent() || !controlHost.IsOn || currentCatalog?.Gestures is not >= 1) return;
+                    ReleaseInput();
+                    Send(MessageKind.Gesture, new { gesture, fingers = 3 });
+                }));
+            }
+        }
+        if (CanStopViewing)
+        {
+            if (menu.Items.Count > 0) menu.Items.Add(new MenuFlyoutSeparator());
+            menu.Items.Add(CommandItem("Stop viewing", () => { if (StillCurrent()) StopViewing(); }, "\uE71A"));
+        }
     }
 
     private MenuFlyout BuildKeyboardFlyout()
     {
         var flyout = ViewerMenuFlyout();
-        foreach (var (title, usage, modifiers) in new (string, ushort, ulong)[] { ("Escape", 41, 0), ("Tab", 43, 0), ("Enter", 40, 0), ("Command+C (Copy)", 6, 0x100000), ("Command+V (Paste)", 25, 0x100000), ("Command+X (Cut)", 27, 0x100000), ("Command+Z (Undo)", 29, 0x100000), ("Command+A (Select all)", 4, 0x100000), ("Command+Tab (Switch app)", 43, 0x100000), ("Control+Up (Mission Control)", 82, 0x40000) })
+        flyout.Opening += (_, _) =>
         {
-            var item = new MenuFlyoutItem { Text = title };
-            item.Click += (_, _) => { if (controlHost.IsOn && !locked && outbound is not null) { ReleaseInput(); SendKey(usage, true, modifiers); SendKey(usage, false, 0); } };
-            flyout.Items.Add(item);
-        }
+            flyout.Items.Clear();
+            if (!controlHost.IsOn || locked || outbound is null) return;
+            void Key(string label, ushort usage, ulong flags = 0, string? hint = null)
+            {
+                var item = CommandItem(label, () =>
+                {
+                    if (!controlHost.IsOn || locked || outbound is null) return;
+                    ReleaseInput();
+                    SendKey(usage, true, flags);
+                    SendKey(usage, false, 0);
+                });
+                if (hint is not null) item.KeyboardAcceleratorTextOverride = hint;
+                flyout.Items.Add(item);
+            }
+            Key("Escape", 41);
+            Key("Tab", 43);
+            Key("Enter", 40);
+            flyout.Items.Add(new MenuFlyoutSeparator());
+            string modifier = WindowsHost ? "Ctrl+" : "Command+";
+            Key("Copy", 6, ViewerKeyboard.Command, modifier + "C");
+            Key("Paste", 25, ViewerKeyboard.Command, modifier + "V");
+            Key("Cut", 27, ViewerKeyboard.Command, modifier + "X");
+            Key("Undo", 29, ViewerKeyboard.Command, modifier + "Z");
+            Key("Select all", 4, ViewerKeyboard.Command, modifier + "A");
+            flyout.Items.Add(new MenuFlyoutSeparator());
+            Key("Switch app", 43, WindowsHost ? ViewerKeyboard.Option : ViewerKeyboard.Command, WindowsHost ? "Alt+Tab" : "Command+Tab");
+            if (!WindowsHost) Key("Mission Control", 82, ViewerKeyboard.Control, "Control+Up");
+        };
         return flyout;
     }
 }

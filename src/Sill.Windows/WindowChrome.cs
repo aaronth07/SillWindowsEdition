@@ -61,10 +61,10 @@ internal static class WindowChrome
     // DWM draws the native frame and expects a COLORREF in BGR byte order (#3E3E3F).
     internal const int NeutralBorderColor = 0x003f3e3e;
 
-    internal static int ApplyBorder(nint handle, bool seamless = false)
+    internal static int ApplyBorder(nint handle)
     {
         bool highContrast = new global::Windows.UI.ViewManagement.AccessibilitySettings().HighContrast;
-        int color = highContrast ? unchecked((int)0xffffffff) : seamless ? unchecked((int)0xfffffffe) : NeutralBorderColor;
+        int color = highContrast ? unchecked((int)0xffffffff) : NeutralBorderColor;
         return DwmSetWindowAttribute(handle, 34, ref color, sizeof(int));
     }
 

@@ -141,7 +141,7 @@ internal sealed partial class ViewerWindow
         if (touch.Single) BeginTouchDrag();
         var action = touch.Up(id, point);
         if (touchDragging) { ReleaseStreamPointer("left", point, id); touchDragging = false; }
-        if (action is { } command && currentCatalog?.Gestures >= 1 && heldButtons.Count == 0 && heldKeys.Count == 0)
+        if (action is { } command && currentCatalog?.Gestures >= 1 && heldButtons.Count == 0 && keyboard.Count == 0)
             Queue(MessageKind.Gesture, ViewerCommands.Gesture(command.Gesture, command.Fingers).Payload, false);
         stage.ReleasePointerCapture(args.Pointer);
         if (touch.Count == 0) RevealFloatingTouchControls();

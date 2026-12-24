@@ -18,6 +18,26 @@ internal static class HostSettingsTests
         await FileHostTests.RunAsync();
     }
 
+    internal static void PointerPersistence()
+    {
+        var directory = Directory.CreateTempSubdirectory("sill-pointer-settings-");
+        try
+        {
+            var store = new HostPreferencesStore(directory.FullName);
+            Sill.Windows.Networking.SecretFile.Write(Path.Combine(directory.FullName, "sharing.dpapi"), Wire.Encode(new { settings = HostPreferences.Default.Settings }));
+            Check(store.Load().PointerSpeed == 10 && !store.Load().TouchInput, "legacy pointer defaults");
+            var value = HostPreferences.Default with { PointerSpeed = 20, TouchInput = true };
+            store.Save(value);
+            Check(new HostPreferencesStore(directory.FullName).Load() == value, "protected pointer settings survive reopening");
+            Check(!System.Text.Encoding.UTF8.GetString(File.ReadAllBytes(Path.Combine(directory.FullName, "sharing.dpapi"))).Contains("pointerSpeed", StringComparison.Ordinal), "pointer settings protected at rest");
+            foreach (int speed in new[] { int.MinValue, 1, 31, int.MaxValue })
+                Check((value with { PointerSpeed = speed }).Validated().PointerSpeed == 10, "invalid pointer speed defaults");
+            foreach (int speed in new[] { 2, 10, 30 })
+                Check((value with { PointerSpeed = speed }).Validated().PointerSpeed == speed, "valid pointer speed retained");
+        }
+        finally { directory.Delete(true); }
+    }
+
     private static void Persistence()
     {
         var directory = Directory.CreateTempSubdirectory("sill-settings-test-");
@@ -40,6 +60,10 @@ internal static class HostSettingsTests
             store.Save(expected);
             Check(store.Persistent && store.Error is null, "preferences save succeeds");
             Check(new HostPreferencesStore(directory.FullName).Load() == expected, "preferences survive reopening");
+            store.Save(expected with { SeparateDisplays = true });
+            Check(new HostPreferencesStore(directory.FullName).Load().SeparateDisplays,
+                "an explicit gap requirement survives reopening");
+            store.Save(expected);
             var audioPreferences = expected with { AudioEndpoint = "test.output", Settings = expected.Settings with { AudioCodec = AudioCodec.Pcm16, AudioChannels = 1 } };
             store.Save(audioPreferences);
             Check(new HostPreferencesStore(directory.FullName).Load() == audioPreferences,

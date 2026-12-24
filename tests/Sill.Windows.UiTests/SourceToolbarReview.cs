@@ -24,11 +24,22 @@ public sealed partial class TestApplication
         var disconnect = GetPrivateField<Button>(viewer, "endSession");
         var toolbar = GetPrivateField<Grid>(viewer, "viewingToolbar");
         var sources = GetPrivateField<ComboBox>(viewer, "sources");
+        var preview = GetPrivateField<ToggleButton>(viewer, "previewToggle");
+        var sourceActions = GetPrivateField<Button>(viewer, "sourceCommands");
         Require(AppAppearance.ReadableText(AppAppearance.ControlAccent(Microsoft.UI.Colors.Black, true)) == Microsoft.UI.Colors.Black &&
             AppAppearance.ReadableText(AppAppearance.ControlAccent(Microsoft.UI.Colors.White, false)) == Microsoft.UI.Colors.White,
             "Custom Windows accent colors must remain readable in each theme");
         Require(desktop.Parent == apps.Parent && Grid.GetColumn(desktop) == Grid.GetColumn(apps) + 1,
             "Desktop switching must sit beside the app drawer");
+        Require(preview.Parent == sources.Parent && sourceActions.Parent == sources.Parent &&
+            Grid.GetColumn(preview) < Grid.GetColumn(sources) && Grid.GetColumn(sourceActions) > Grid.GetColumn(sources),
+            "Window previews must precede the source picker, with source actions beside it");
+        var statusActions = GetPrivateField<StackPanel>(viewer, "statusActions");
+        var statusButtons = statusActions.Children.OfType<Button>().ToArray();
+        int settingsIndex = Array.IndexOf(statusButtons, GetPrivateField<Button>(viewer, "toolsButton"));
+        Require(settingsIndex >= 0 && statusButtons.Skip(settingsIndex + 1).Take(2).Select(AutomationProperties.GetName)
+            .SequenceEqual(["Picture in picture", "Full screen"]),
+            "Viewer settings must immediately precede picture in picture and full screen");
         Require(hostMenus.Parent == toolbar && Grid.GetColumn(hostMenus) == Grid.GetColumn(disconnect) - 1 &&
             toolbar.Children.OfType<Border>().Any(item => Grid.GetColumn(item) == Grid.GetColumn(hostMenus) - 1) &&
             hostMenus.Content is PathIcon { Data: not null }, "Host menus must follow the divider immediately before Disconnect");
@@ -89,6 +100,7 @@ public sealed partial class TestApplication
         await CheckSinglePreviewLayoutAsync(viewer, root, initial, output);
         await CheckPreviewToggleAsync(viewer, root, initial, output);
         await CheckSeamlessSourceAsync(viewer, root, outbound, initial, output);
+        await CheckContextActionsAsync(viewer, root, outbound, initial, output);
 
         ApplyCatalog(viewer, initial);
         DrainCommands(outbound);
@@ -142,10 +154,214 @@ public sealed partial class TestApplication
         Require(!viewer.AppWindow.IsVisible, "Source toolbar checks must keep the viewer hidden");
         Console.WriteLine("PASS hidden source tile outlines, fixed geometry, theme resources, toolbar order and stock/Windows desktop switching");
 
-        static void Require(bool condition, string reason)
+    }
+
+    private static void Require(bool condition, string reason)
+    {
+        if (!condition) throw new InvalidOperationException(reason);
+    }
+
+    private static IEnumerable<MenuFlyoutItemBase> SourceMenuItems(IEnumerable<MenuFlyoutItemBase> items)
+    {
+        foreach (var item in items)
         {
-            if (!condition) throw new InvalidOperationException(reason);
+            yield return item;
+            if (item is MenuFlyoutSubItem submenu)
+                foreach (var child in SourceMenuItems(submenu.Items)) yield return child;
         }
+    }
+
+    private static MenuFlyoutItem SourceMenuItem(MenuFlyout menu, string text) =>
+        SourceMenuItems(menu.Items).OfType<MenuFlyoutItem>().Single(item => item.Text == text);
+
+    private static void InvokeSourceMenuItem(MenuFlyoutItem item)
+    {
+        var peer = FrameworkElementAutomationPeer.CreatePeerForElement(item) ?? new MenuFlyoutItemAutomationPeer(item);
+        if (peer.GetPattern(PatternInterface.Invoke) is not IInvokeProvider action)
+            throw new InvalidOperationException($"The {item.Text} menu action is not accessible.");
+        action.Invoke();
+    }
+
+    private static async Task CheckContextActionsAsync(ViewerWindow viewer, Grid root, Channel<WireMessage> outbound,
+        RemoteCatalog initial, string output)
+    {
+        var sourceButton = GetPrivateField<Button>(viewer, "sourceCommands");
+        var hostButton = GetPrivateField<Button>(viewer, "hostCommandsButton");
+        var control = GetPrivateField<ToggleSwitch>(viewer, "controlHost");
+        bool previousControl = control.IsOn;
+        var sourceMenu = (MenuFlyout)sourceButton.Flyout;
+        var hostMenu = (Flyout)hostButton.Flyout;
+        var sourceMode = sourceMenu.ShowMode;
+        var hostMode = hostMenu.ShowMode;
+        sourceMenu.ShowMode = FlyoutShowMode.Transient;
+        hostMenu.ShowMode = FlyoutShowMode.Transient;
+        try
+        {
+            control.IsOn = true;
+            ApplyCatalog(viewer, initial);
+            Require(AutomationProperties.GetName(sourceButton) == "Window actions", "The source action must describe the current window");
+            sourceMenu.ShowAt(sourceButton);
+            await UntilAsync(() => VisualTreeHelper.GetOpenPopupsForXamlRoot(root.XamlRoot)
+                .Any(popup => popup.Child is MenuFlyoutPresenter), "source action menu");
+            var sourcePresenter = VisualTreeHelper.GetOpenPopupsForXamlRoot(root.XamlRoot)
+                .Select(popup => popup.Child).OfType<MenuFlyoutPresenter>().Single();
+            await RenderPresentedAsync(sourcePresenter, Path.Combine(output, "source-window-actions.png"));
+            foreach (string label in new[] { "Minimize on host", "Full screen on host", "Close window on host", "Stop viewing" })
+                Require(SourceMenuItem(sourceMenu, label).IsEnabled, $"{label} must be available for the current window");
+            Require(!SourceMenuItems(sourceMenu.Items).OfType<MenuFlyoutSubItem>().Any(item => item.Text == "Desktop actions"),
+                "Window actions must not offer desktop gestures");
+            var stale = SourceMenuItem(sourceMenu, "Minimize on host");
+            var staleStop = SourceMenuItem(sourceMenu, "Stop viewing");
+            DrainCommands(outbound);
+            InvokeSourceMenuItem(stale);
+            var commands = DrainCommands(outbound).Where(message => message.Kind == MessageKind.WindowCommand).ToArray();
+            Require(commands.Length == 1, "A window action must send exactly one window command");
+            using (var payload = JsonDocument.Parse(commands[0].Payload))
+                Require(payload.RootElement.GetProperty("id").GetUInt32() == initial.Windows[0].Id &&
+                    payload.RootElement.GetProperty("action").GetString() == "minimize", "The command must target the selected window");
+            sourceMenu.Hide();
+            SetPrivateField(viewer, "latestCatalog", initial with { Active = JsonSerializer.SerializeToElement(new SourceChoice(SourceKind.Window, initial.Windows[1].Id).ToWire()) });
+            try
+            {
+                DrainCommands(outbound);
+                if (stale.IsEnabled) InvokeSourceMenuItem(stale);
+                Require(!DrainCommands(outbound).Any(message => message.Kind == MessageKind.WindowCommand),
+                    "A pending source change must block an action on the previous window");
+            }
+            finally { SetPrivateField(viewer, "latestCatalog", null); }
+            ApplyCatalog(viewer, initial with { Active = JsonSerializer.SerializeToElement(new SourceChoice(SourceKind.Window, initial.Windows[1].Id).ToWire()) });
+            DrainCommands(outbound);
+            if (stale.IsEnabled) InvokeSourceMenuItem(stale);
+            if (staleStop.IsEnabled) InvokeSourceMenuItem(staleStop);
+            Require(!DrainCommands(outbound).Any(message => message.Kind is MessageKind.WindowCommand or MessageKind.SelectSource),
+                "Actions retained from an earlier source must not affect the new window");
+
+            var desktop = initial with { Active = JsonSerializer.SerializeToElement(new SourceChoice(SourceKind.Desktop).ToWire()), Gestures = 0 };
+            ApplyCatalog(viewer, desktop);
+            InvokePrivate(viewer, "PopulateSourceActions", sourceMenu);
+            Require(AutomationProperties.GetName(sourceButton) == "Desktop actions" &&
+                !SourceMenuItems(sourceMenu.Items).OfType<MenuFlyoutItem>().Any(item => item.Text == "Minimize on host") &&
+                !SourceMenuItems(sourceMenu.Items).OfType<MenuFlyoutItem>().Any(item => item.Text is "Mission Control" or "Task view") &&
+                SourceMenuItem(sourceMenu, "Stop viewing").IsEnabled, "Desktop actions must reflect the current source and host capabilities");
+            ApplyCatalog(viewer, desktop with { Gestures = 1 });
+            InvokePrivate(viewer, "PopulateSourceActions", sourceMenu);
+            Require(SourceMenuItems(sourceMenu.Items).OfType<MenuFlyoutItem>().Any(item => (item.Text is "Mission Control" or "Task view") && item.IsEnabled),
+                "Desktop gestures must be available when the host supports them");
+            control.IsOn = false;
+            InvokePrivate(viewer, "PopulateSourceActions", sourceMenu);
+            Require(!SourceMenuItems(sourceMenu.Items).OfType<MenuFlyoutItem>().Any(item => (item.Text is "Mission Control" or "Task view") && item.IsEnabled) &&
+                SourceMenuItem(sourceMenu, "Stop viewing").IsEnabled && !hostButton.IsEnabled,
+                "Desktop gestures must respect control permission");
+            control.IsOn = true;
+            ApplyCatalog(viewer, initial);
+            InvokePrivate(viewer, "PopulateSourceActions", sourceMenu);
+            var blocked = SourceMenuItem(sourceMenu, "Minimize on host");
+            control.IsOn = false;
+            DrainCommands(outbound);
+            if (blocked.IsEnabled) InvokeSourceMenuItem(blocked);
+            Require(!DrainCommands(outbound).Any(message => message.Kind == MessageKind.WindowCommand),
+                "A retained window action must respect revoked control permission");
+            control.IsOn = true;
+            ApplyCatalog(viewer, initial with { Locked = true });
+            DrainCommands(outbound);
+            if (blocked.IsEnabled) InvokeSourceMenuItem(blocked);
+            Require(!DrainCommands(outbound).Any(message => message.Kind == MessageKind.WindowCommand) && !hostButton.IsEnabled,
+                "A locked host must block retained window actions and host menus");
+
+            ApplyCatalog(viewer, initial);
+            DrainCommands(outbound);
+            hostMenu.ShowAt(hostButton);
+            var list = GetPrivateField<ListView>(viewer, "remoteMenuList");
+            InvokePrivate(viewer, "UpdateRemoteMenu", new RemoteMenu(Version: 1, App: "Example app", Menus:
+                [new RemoteMenuItem(Id: "file", Title: "File", Enabled: true, Submenu: true),
+                 new RemoteMenuItem(Id: "edit", Title: "Edit", Enabled: true, Submenu: true)]));
+            await UntilAsync(() => list.Items.Count == 2 && VisualTreeHelper.GetOpenPopupsForXamlRoot(root.XamlRoot)
+                .Any(popup => popup.Child is FlyoutPresenter presenter && ReferenceEquals(presenter.Content, hostMenu.Content)), "host menu flyout");
+            var hostPresenter = VisualTreeHelper.GetOpenPopupsForXamlRoot(root.XamlRoot).Select(popup => popup.Child)
+                .OfType<FlyoutPresenter>().Single(presenter => ReferenceEquals(presenter.Content, hostMenu.Content));
+            Require(DrainCommands(outbound).Any(message => message.Kind == MessageKind.FetchMenu),
+                "Opening host menus must request the current menu list");
+            await RenderPresentedAsync(hostPresenter, Path.Combine(output, "host-menu.png"));
+            await CheckHostSubmenuAsync(viewer, list, hostPresenter, outbound, output);
+            Console.WriteLine("PASS contextual source actions, current source and permissions, and direct host menu flyout.");
+        }
+        finally
+        {
+            sourceMenu.Hide(); hostMenu.Hide();
+            sourceMenu.ShowMode = sourceMode; hostMenu.ShowMode = hostMode;
+            control.IsOn = previousControl;
+            ApplyCatalog(viewer, initial);
+            DrainCommands(outbound);
+        }
+    }
+
+    private static async Task CheckHostSubmenuAsync(ViewerWindow viewer, ListView list, FlyoutPresenter presenter,
+        Channel<WireMessage> outbound, string output)
+    {
+        async Task OpenRowAsync(int index)
+        {
+            await UntilAsync(() => list.ContainerFromIndex(index) is ListViewItem { ContentTemplateRoot: Grid }, "host menu item realization");
+            var item = (ListViewItem)list.ContainerFromIndex(index);
+            var peer = FrameworkElementAutomationPeer.CreatePeerForElement(item) ?? new ListViewItemAutomationPeer(item);
+            var listPeer = FrameworkElementAutomationPeer.CreatePeerForElement(list) ?? new ListViewAutomationPeer(list);
+            var dataPeer = listPeer.GetChildren().OfType<ListViewItemDataAutomationPeer>()
+                .SingleOrDefault(candidate => ReferenceEquals(candidate.Item, list.Items[index]));
+            if ((peer.GetPattern(PatternInterface.Invoke) ?? dataPeer?.GetPattern(PatternInterface.Invoke)) is not IInvokeProvider invoke)
+                throw new InvalidOperationException("The host menu item does not expose its Invoke pattern.");
+            invoke.Invoke();
+        }
+        long RequestToken(string expectedId)
+        {
+            var request = DrainCommands(outbound).Where(message => message.Kind == MessageKind.FetchMenu).ToArray();
+            Require(request.Length == 1, "Opening a submenu must request it once");
+            using var payload = JsonDocument.Parse(request[0].Payload);
+            Require(payload.RootElement.GetProperty("id").GetString() == expectedId &&
+                payload.RootElement.GetProperty("version").GetInt64() == 1, "The submenu request must identify its menu and version");
+            return payload.RootElement.GetProperty("token").GetInt64();
+        }
+
+        var title = GetPrivateField<TextBlock>(viewer, "remoteMenuTitle");
+        var back = GetPrivateField<Button>(viewer, "remoteMenuBack");
+        await OpenRowAsync(0);
+        long token = RequestToken("file");
+        RemoteMenuItem[] fileItems = [new(Id: "new", Title: "New window", Enabled: true, Key: "⌘N"),
+            new(Id: "save", Title: "Save", Enabled: false, Key: "⌘S"), new(Separator: true),
+            new(Id: "sidebar", Title: "Show sidebar", Enabled: true, Mark: "✓", Key: "⌘⌥S"),
+            new(Id: "arrange", Title: "Arrange", Enabled: true, Submenu: true)];
+        InvokePrivate(viewer, "UpdateRemoteMenu", new RemoteMenu(Version: 1, Answering: token + 1, Items: fileItems));
+        InvokePrivate(viewer, "UpdateRemoteMenu", new RemoteMenu(Version: 2, Answering: token, Items: fileItems));
+        Require(title.Text == "Example app" && !list.IsEnabled && list.Items.Count == 2,
+            "Replies with stale tokens or versions must not replace the pending menu");
+        InvokePrivate(viewer, "UpdateRemoteMenu", new RemoteMenu(Version: 1, Answering: token, Items: fileItems));
+        await UntilAsync(() => list.Items.Count == 4 &&
+            list.ContainerFromIndex(3) is ListViewItem { ContentTemplateRoot: Grid last } && ((TextBlock)last.Children[1]).Text == "Arrange" &&
+            list.ContainerFromIndex(1) is ListViewItem { ContentTemplateRoot: Grid inactive } && ((TextBlock)inactive.Children[1]).Text == "Save" &&
+            list.ContainerFromIndex(2) is ListViewItem { ContentTemplateRoot: Grid grid } && ((TextBlock)grid.Children[1]).Text == "Show sidebar",
+            "rendered host submenu rows");
+        var disabled = (ListViewItem)list.ContainerFromIndex(1);
+        var marked = (ListViewItem)list.ContainerFromIndex(2);
+        var markedGrid = (Grid)marked.ContentTemplateRoot;
+        Require(title.Text == "File" && back.Visibility == Visibility.Visible && !disabled.IsEnabled &&
+            AutomationProperties.GetName(marked) == "Selected, Show sidebar" &&
+            AutomationProperties.GetAcceleratorKey(marked) == "⌘⌥S" &&
+            markedGrid.Children[0].Visibility == Visibility.Visible && markedGrid.Children[0].Opacity == 1 &&
+            ((TextBlock)markedGrid.Children[2]).Text == "⌘⌥S" && markedGrid.BorderThickness.Top > 0,
+            "The submenu must expose disabled commands, marks, shortcuts and groups");
+        await RenderPresentedAsync(presenter, Path.Combine(output, "host-submenu.png"));
+        await OpenRowAsync(3);
+        long deepToken = RequestToken("arrange");
+        InvokePrivate(viewer, "UpdateRemoteMenu", new RemoteMenu(Version: 1, Answering: deepToken,
+            Items: [new(Id: "name", Title: "By name", Enabled: true, Mark: "✓"), new(Id: "date", Title: "By date", Enabled: true)]));
+        Require(title.Text == "Arrange" && list.Items.Count == 2, "A deeper submenu must show its own commands");
+        InvokeButton(back);
+        Require(title.Text == "File" && list.Items.Count == 4 && back.Visibility == Visibility.Visible,
+            "Back must return one level to the parent submenu");
+        var refresh = Children<Button>((DependencyObject)presenter.Content).Single(button => AutomationProperties.GetName(button) == "Refresh host menus");
+        DrainCommands(outbound);
+        InvokeButton(refresh);
+        Require(title.Text == "Example app" && back.Visibility == Visibility.Collapsed && list.Items.Count == 2 &&
+            DrainCommands(outbound).Count(message => message.Kind == MessageKind.FetchMenu) == 1,
+            "Refresh must return to the top level and request fresh host menus");
     }
 
     private static async Task CheckSeamlessSourceAsync(ViewerWindow viewer, Grid root, Channel<WireMessage> outbound, RemoteCatalog catalog, string output)

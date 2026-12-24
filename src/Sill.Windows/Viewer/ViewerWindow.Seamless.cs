@@ -300,12 +300,12 @@ internal sealed partial class ViewerWindow
 
     private void HideViewerFlyouts()
     {
-        desktopButton.ContextFlyout?.Hide();
         viewerToolsFlyout?.Hide();
         hostCommandsButton.Flyout?.Hide();
         settingsButton.Flyout?.Hide();
         textSizeButton.Flyout?.Hide();
-        foreach (var button in new[] { appsButton, menusButton, windowButton, keyboardButton, gesturesButton, displaysButton, clipboardButton, filesButton }) button.Flyout?.Hide();
+        HideSourceActions();
+        foreach (var button in new[] { appsButton, keyboardButton, clipboardButton, filesButton }) button.Flyout?.Hide();
     }
 
     private void UpdateViewerCaption()
@@ -364,7 +364,7 @@ internal sealed partial class ViewerWindow
         nint handle = WinRT.Interop.WindowNative.GetWindowHandle(this);
         int corners = 2;
         _ = ViewerChromeNative.DwmSetWindowAttribute(handle, 33, ref corners, sizeof(int));
-        WindowChrome.ApplyBorder(handle, isSeamless);
+        WindowChrome.ApplyBorder(handle);
         if (!isSeamless && nativeCaption.IsLoaded) nativeCaption.RecomputeDragRegions();
     }
 
@@ -400,6 +400,7 @@ internal sealed partial class ViewerWindow
     {
         seamlessCaptionColor = color;
         if (!windowClosed && isSeamless && seamlessHeaderStyle.SelectedIndex == 1) ApplyCaptionColors();
+        else if (!windowClosed) UpdateFloatingTint();
     }
 
     private void ApplyCaptionColors()
@@ -511,7 +512,7 @@ internal sealed partial class ViewerWindow
         => DispatcherQueue.TryEnqueue(() =>
         {
             if (windowClosed) return;
-            WindowChrome.ApplyBorder(WindowHandle, isSeamless);
+            WindowChrome.ApplyBorder(WindowHandle);
             RefreshAppAppearance();
             UpdateRecordingOverlayAppearance();
             if (isSeamless) ApplySeamlessAppearance(); else ApplyCaptionColors();
@@ -560,10 +561,15 @@ internal static class ViewerChromeNative
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool ShowWindowAsync(nint window, int command);
 
+    // Pointer events can be queued while a XAML button opens or dismisses a
+    // flyout. DefWindowProc must not enter its modal move loop after button-up.
+    internal static bool PrimaryButtonDown => GetAsyncKeyState(GetSystemMetrics(23) != 0 ? 2 : 1) < 0;
+
     internal static void MoveWindowFromPointer(nint window)
     {
-        if (!GetCursorPos(out var point)) return;
+        if (!PrimaryButtonDown || !GetCursorPos(out var point)) return;
         _ = ReleaseCapture();
+        if (!PrimaryButtonDown) return;
         // DefWindowProc handles the standard caption drag, including Windows snap behavior.
         nint packedPoint = unchecked((nint)((point.Y << 16) | (point.X & 0xffff)));
         _ = SendMessageW(window, 0x00a1, 2, packedPoint);
@@ -571,6 +577,10 @@ internal static class ViewerChromeNative
 
     [StructLayout(LayoutKind.Sequential)]
     private struct CursorPoint { public int X; public int Y; }
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetCursorPos(out CursorPoint point);

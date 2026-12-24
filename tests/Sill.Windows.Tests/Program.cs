@@ -26,6 +26,11 @@ internal static class Program
             return GdiCaptureWorker.RunAsync(args[1..]).GetAwaiter().GetResult();
         try
         {
+            if (args is ["--computer-preview-fixtures"])
+            {
+                ComputerPreviewTests.Run();
+                return 0;
+            }
             if (args is ["--ffmpeg", var latencyTool, "--viewer-latency"])
             {
                 ViewerLatencyTests.RunAsync(Path.GetFullPath(latencyTool)).GetAwaiter().GetResult();
@@ -93,6 +98,25 @@ internal static class Program
                 MacCompatibilityTests.RunAsync().GetAwaiter().GetResult();
                 return 0;
             }
+            if (args is ["--display-readback"])
+            {
+                DisplayServiceTests.CheckReadback();
+                return 0;
+            }
+            if (args is ["--display-setup", "install" or "remove"])
+            {
+                var action = args[1] == "install" ? Host.DisplayAction.Install : Host.DisplayAction.Remove;
+                if (Host.DisplaySetup.Installed() == (action == Host.DisplayAction.Install))
+                    throw new InvalidOperationException("Display setup is already in the requested state.");
+                Host.DisplaySetup.RunAsync(action, CancellationToken.None).GetAwaiter().GetResult();
+                Console.WriteLine($"PASS display setup {args[1]}");
+                return 0;
+            }
+            if (args is ["--display-package", var package])
+            {
+                DisplayServiceTests.VerifyPackage(Path.GetFullPath(package));
+                return 0;
+            }
             if (args is ["--resize-fixtures"])
             {
                 ViewerSeamlessTests.Run();
@@ -129,6 +153,11 @@ internal static class Program
             if (args is ["--virtual-display-fixture"])
             {
                 VirtualDisplayFixture.RunAsync().GetAwaiter().GetResult();
+                return 0;
+            }
+            if (args is ["--display-session", "separate" or "adjacent"])
+            {
+                VirtualDisplayFixture.RunSessionAsync(args[1] == "separate").GetAwaiter().GetResult();
                 return 0;
             }
             if (args is ["--ffmpeg", var loopbackFfmpeg, "--hdr-loopback"])
@@ -178,6 +207,8 @@ internal static class Program
         await PenMessageTests.RunAsync();
         await CursorKindTests.RunAsync();
         RemotePenTests.Run();
+        RemotePointerTests.Run();
+        HostSettingsTests.PointerPersistence();
         ViewerPenTests.Run();
         await HostPenTests.RunAsync();
     }
@@ -253,6 +284,7 @@ internal static class Program
         await AppInstanceTests.RunAsync();
         StartupRegistrationTests.Run();
         AppPreferencesTests.Run();
+        ComputerPreviewTests.Run();
         Console.WriteLine("PASS single-instance activation, malformed requests, and isolated settings");
         await HostSettingsTests.RunAsync();
         Console.WriteLine("PASS host preferences, capability limits, and shared settings synchronization");

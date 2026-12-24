@@ -7,7 +7,8 @@ namespace Sill.Windows.Viewer;
 internal sealed record ViewerPreferences(int PictureSize = 0, int FrameRate = 0, int TextSize = 0,
     bool ReverseScroll = false, bool ControlHost = true, bool RequestHdr = true,
     int SeamlessHeader = 0, bool ShowStreamingIcon = false, int ScalingFilter = 0, bool UseAppIconsInWindowSwitcher = false,
-    bool MuteAudio = false, ViewerMediaPreferences? Media = null, bool IncludeRecordingSound = true, string? RecordingFolder = null)
+    bool MuteAudio = false, ViewerMediaPreferences? Media = null, bool IncludeRecordingSound = true, string? RecordingFolder = null,
+    bool CtrlSendsCommand = true, bool CtrlBackspaceDeletesWord = true)
 {
     internal ViewerPreferences Validate() => this with
     {
@@ -44,6 +45,8 @@ internal sealed partial class ViewerWindow
         useAppIcons.IsOn = new ViewerPreferences().UseAppIconsInWindowSwitcher;
         SettingsControls.OnChoiceChanged(seamlessHeaderStyle, ChangeSeamlessHeader);
         showStreamingIcon.Toggled += (_, _) => ApplySeamlessAppearance();
+        ctrlCommand.Toggled += (_, _) => keyboard.Release(SendKey);
+        ctrlWordDelete.Toggled += (_, _) => keyboard.Release(SendKey);
         if (stateDirectory == null) return;
         string path = Path.Combine(stateDirectory, "preferences.dpapi");
         try
@@ -53,6 +56,8 @@ internal sealed partial class ViewerWindow
             frameRate.SelectedIndex = preferences.FrameRate;
             textScale.Value = preferences.TextSize;
             reverseScroll.IsOn = preferences.ReverseScroll;
+            ctrlCommand.IsOn = preferences.CtrlSendsCommand;
+            ctrlWordDelete.IsOn = preferences.CtrlBackspaceDeletesWord;
             controlHost.IsOn = preferences.ControlHost;
             requestHdr.IsOn = preferences.RequestHdr;
             seamlessHeaderStyle.SelectedIndex = preferences.SeamlessHeader;
@@ -74,6 +79,8 @@ internal sealed partial class ViewerWindow
         SettingsControls.OnChoiceChanged(frameRate, Save);
         textScale.ValueChanged += (_, _) => Save();
         reverseScroll.Toggled += (_, _) => Save();
+        ctrlCommand.Toggled += (_, _) => Save();
+        ctrlWordDelete.Toggled += (_, _) => Save();
         controlHost.Toggled += (_, _) => Save();
         requestHdr.Toggled += (_, _) => Save();
         SettingsControls.OnChoiceChanged(seamlessHeaderStyle, Save);
@@ -92,7 +99,7 @@ internal sealed partial class ViewerWindow
                 new ViewerPreferences(displayMode.SelectedIndex, frameRate.SelectedIndex, (int)textScale.Value,
                     reverseScroll.IsOn, controlHost.IsOn, requestHdr.IsOn, seamlessHeaderStyle.SelectedIndex,
                     showStreamingIcon.IsOn, scalingFilter.SelectedIndex, useAppIcons.IsOn, muteAudio.IsOn, mediaPreferences,
-                    recordingSound.IsOn, recordingCustomFolder).Save(path);
+                    recordingSound.IsOn, recordingCustomFolder, ctrlCommand.IsOn, ctrlWordDelete.IsOn).Save(path);
             }
             catch (Exception error) when (error is IOException or CryptographicException or UnauthorizedAccessException)
             {

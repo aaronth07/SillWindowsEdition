@@ -324,6 +324,13 @@ public sealed partial class TestApplication
             trayClose.IsOn = true;
             appPage.SelectTab(2);
             var playbackRenderer = Children<ComboBox>(appPage).Single(box => Equals(box.Header, "SDR renderer"));
+            var presentation = Children<ComboBox>(appPage).Single(box => Equals(box.Header, "DirectX presentation"));
+            foreach (var choice in new[] { playbackRenderer, presentation })
+            {
+                Require(ToolTipService.GetToolTip(choice) is string { Length: > 25 } &&
+                    choice.Items.OfType<ComboBoxItem>().Count(item => ToolTipService.GetToolTip(item) is string { Length: > 25 } &&
+                    !string.IsNullOrWhiteSpace(AutomationProperties.GetHelpText(item))) == 3, "Playback option descriptions");
+            }
             playbackRenderer.SelectedIndex = 1;
             var hardwareDecoder = Children<ToggleSwitch>(appPage).Single(toggle => AutomationProperties.GetName(toggle) == "Use hardware video decoding");
             hardwareDecoder.IsOn = false;
@@ -334,10 +341,16 @@ public sealed partial class TestApplication
                 throw new InvalidOperationException("Local playback preferences were lost when saved from App settings.");
             playbackRenderer.SelectedIndex = 0;
             hardwareDecoder.IsOn = true;
-            await RenderAsync(root, 900, 700, Path.Combine(output, "app-settings-playback.png"));
+            await RenderWithThemeBackgroundAsync(root, 900, 700, Path.Combine(output, "app-settings-playback.png"));
+            presentation.SelectedIndex = 1;
+            playbackRenderer.SelectedIndex = 2;
+            await RenderWithThemeBackgroundAsync(root, 480, 780, Path.Combine(output, "app-settings-playback-narrow.png"));
+            Require(Children<TextBlock>(appPage).Any(t => t.Text.Contains("steadier motion", StringComparison.Ordinal)) &&
+                AutomationProperties.GetHelpText(hardwareDecoder).Contains("software", StringComparison.Ordinal), "Playback advice follows the active choice");
+            playbackRenderer.SelectedIndex = presentation.SelectedIndex = 0;
             appPage.SelectTab(3);
             var about = Children<TextBlock>((Grid)((ScrollViewer)appNav.Content).Content).Select(text => text.Text);
-            if (!about.Contains($"Version {typeof(AppSettingsPage).Assembly.GetName().Version!.ToString(3)}"))
+            if (!about.Contains($"Version {AppInstance.DisplayVersion}"))
                 throw new InvalidOperationException("About did not show the running version.");
             await RenderAsync(root, 800, 600, Path.Combine(output, "app-settings-about.png"));
             appPage.SelectTab(1);
@@ -375,6 +388,7 @@ public sealed partial class TestApplication
                 blendChoices.SelectedIndex = (int)blend;
                 Children<Slider>(group).Single().Value = amount;
             }
+            CheckInstalledFont(Choice("Font"), appPage, preferences);
             Choice("Font").SelectedIndex = (int)InterfaceFont.Segoe;
             Children<Slider>(appearance).Single(item => AutomationProperties.GetName(item) == "Text size").Value = 150;
             await UntilAsync(() => preferences.Current.TextSize == 150, "appearance slider preferences saved");
@@ -384,7 +398,7 @@ public sealed partial class TestApplication
                 savedAppearance.PanelStyle != new SurfaceAppearance(SurfaceBlend.ColorOverlay, 65) ||
                 savedAppearance.MenuStyle != new SurfaceAppearance(SurfaceBlend.ThinAcrylic, 75) ||
                 savedAppearance.AccentStyle != new SurfaceAppearance(SurfaceBlend.Acrylic, 45) ||
-                savedAppearance.Font != InterfaceFont.Segoe || savedAppearance.TextSize != 150)
+                savedAppearance.InstalledFont is not null || savedAppearance.Font != InterfaceFont.Segoe || savedAppearance.TextSize != 150)
                 throw new InvalidOperationException($"Appearance choices were not persisted: {savedAppearance}.");
             foreach (var theme in new[] { ElementTheme.Light, ElementTheme.Dark })
             {
@@ -440,6 +454,7 @@ public sealed partial class TestApplication
                 if (picker.TransformToVisual(root).TransformPoint(default).Y >= pairAction.TransformToVisual(root).TransformPoint(default).Y)
                     throw new InvalidOperationException("The computer list must appear before local sharing actions.");
             }
+            await CheckComputerCardsAsync(viewer, picker, root, preferences, state, output);
 
             preferences.Update(new AppPreferences { TextSize = 150 });
             foreach (var theme in new[] { ElementTheme.Light, ElementTheme.Dark })
@@ -605,6 +620,11 @@ public sealed partial class TestApplication
             toolsFlyout.Content = null;
             const int smallWidth = 420, smallHeight = 300;
             var toolsContent = (FrameworkElement)toolsScroll.Content;
+            var inputSection = Children<Expander>(toolsContent).Single(group => Equals(group.Header, "Input and sound"));
+            if (inputSection.Content is not DependencyObject inputContent ||
+                !Children<Button>(inputContent).Any(button => ReferenceEquals(button, GetPrivateField<Button>(viewer, "keyboardButton")) &&
+                    AutomationProperties.GetName(button) == "Send keys"))
+                throw new InvalidOperationException("Send keys must remain in Viewer settings under Input and sound.");
             toolsContent.Width = Math.Clamp(smallWidth - 64, 160, 380);
             toolsScroll.MaxHeight = ViewerWindow.ViewerFlyoutMaxHeight(smallHeight);
             viewer.Content = new FlyoutPresenter { Padding = new Thickness(16), Content = toolsScroll,
@@ -857,6 +877,7 @@ public sealed partial class TestApplication
     private static async Task RenderConnectedAsync(string output, string state, string encoder)
     {
         await CheckCursorPolicyAsync(output, state, encoder);
+        await CheckDesktopFullScreenAsync(output, state, encoder);
         using var lifetime = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         using var hostId = HostIdentity.CreateEphemeral();
         using var viewerId = HostIdentity.CreateEphemeral();
@@ -895,12 +916,38 @@ public sealed partial class TestApplication
                     high.IsOn = false;
                     await Task.Delay(420); // Capture the settled navigation indicator.
                     await RenderAsync(hostRoot, 760, 820, Path.Combine(output, "host-display-options.png"));
+                    var displaySetup = GetPrivateField<Button>(hostWindow, "displaySetup");
+                    hostWindow.ShowDisplaySupport(false, false, true, 0, VirtualDisplayDriver.SetupPrompt);
+                    Require(displaySetup.Visibility == Visibility.Visible && displaySetup.IsEnabled, "Set up virtual display is available while idle");
+                    await RenderWithThemeBackgroundAsync(hostRoot, 520, 620, Path.Combine(output, "host-display-setup.png"));
+                    hostWindow.ShowDisplaySupport(true, false, true, 0, "SudoVDA is available.");
+                    Require(displaySetup.IsEnabled && displaySetup.Visibility == Visibility.Visible &&
+                        Equals(displaySetup.Content, "Set up Sill display service"),
+                        "A compatible driver does not prevent choosing the optional Sill service.");
+                    await RenderAsync(hostRoot, 760, 855, Path.Combine(output, "host-display-existing.png"));
+                    hostWindow.ShowDisplaySupport(true, true, true, 1, null);
+                    Require(!displaySetup.IsEnabled && Equals(displaySetup.Content, "Remove display support"), "Display support cannot be removed during a session");
+                    hostWindow.ShowDisplaySupport(true, false, false, 0, host.State.VirtualDesktopNote);
                     GetPrivateField<ToggleSwitch>(hostWindow, "virtualScreen").IsOn = false;
                 }
                 await RenderAsync(hostRoot, 760, 615, Path.Combine(output, $"host-{item.Content}.png"));
                 if (Equals(item.Content, "Sharing"))
                 {
                     var page = (ScrollViewer)item.Tag;
+                    var mode = GetPrivateField<ComboBox>(hostWindow, "pointerMode");
+                    var speed = GetPrivateField<Slider>(hostWindow, "pointerSpeed");
+                    if (mode.SelectedIndex != 0 || speed.Value != 1 || string.IsNullOrEmpty(AutomationProperties.GetName(speed)))
+                        throw new InvalidOperationException("Mouse input must start at the normal speed.");
+                    speed.Value = 1.6;
+                    if (host.PointerOptions.Speed != 16) throw new InvalidOperationException("Host pointer speed was not applied.");
+                    mode.SelectedIndex = 1;
+                    if (!host.PointerOptions.Touch || GetPrivateField<StackPanel>(hostWindow, "pointerControls").Visibility != Visibility.Collapsed)
+                        throw new InvalidOperationException("Touch mode did not hide mouse speed.");
+                    await RenderAsync(hostRoot, 490, 755, Path.Combine(output, "host-touch.png"));
+                    mode.SelectedIndex = 0;
+                    if (host.PointerOptions.Touch || host.PointerOptions.Speed != 16)
+                        throw new InvalidOperationException("Returning to mouse input must restore the selected speed.");
+                    speed.Value = 1;
                     var remote = Children<Expander>(page).Single(control => Equals(control.Header, "Remote access"));
                     remote.IsExpanded = true;
                     await Task.Delay(350);
@@ -996,7 +1043,7 @@ public sealed partial class TestApplication
             var toolbarButton = GetPrivateField<Button>(viewer, "toolsButton");
             var statusActions = GetPrivateField<StackPanel>(viewer, "statusActions");
             if (statusActions.Visibility != Visibility.Visible || !statusActions.Children.OfType<Button>().Where(button => button.Visibility == Visibility.Visible)
-                .Select(AutomationProperties.GetName).SequenceEqual(["Host text size", "Clipboard", "Seamless app", "Picture in picture", "Full screen"]))
+                .Select(AutomationProperties.GetName).SequenceEqual(["Host text size", "Clipboard", "Seamless app", "Viewer settings", "Picture in picture", "Full screen"]))
                 throw new InvalidOperationException("The connected viewer is missing a display or clipboard action from its status bar.");
             var hostCommands = GetPrivateField<Button>(viewer, "hostCommandsButton");
             var toolbar = GetPrivateField<Grid>(viewer, "viewingToolbar");
@@ -1005,7 +1052,7 @@ public sealed partial class TestApplication
                 !toolbar.Children.OfType<Border>().Any(item => Grid.GetColumn(item) == Grid.GetColumn(hostCommands) - 1) ||
                 hostCommands.Content is not PathIcon ||
                 hostCommands.Flyout is not Flyout { Content: ScrollViewer { Content: StackPanel actions } } ||
-                !actions.Children.OfType<Button>().Any(button => Equals(button.Content, "Host menus")))
+                !Children<ListView>(actions).Any(list => ReferenceEquals(list, GetPrivateField<ListView>(viewer, "remoteMenuList"))))
                 throw new InvalidOperationException("Host menus must follow the divider immediately before Disconnect.");
             toolbarButton.ApplyTemplate();
             if (!VisualStateManager.GoToState(toolbarButton, "PointerOver", false))
@@ -1018,12 +1065,19 @@ public sealed partial class TestApplication
             await CheckAppCursorAsync(viewer, root, callbacks);
             source.SelectedIndex = 1;
             await UntilAsync(() => GetPrivateField<int>(viewer, "imageWidth") > 0, "desktop picture for host cursor checks");
+            var layer = GetPrivateField<Grid>(viewer, "pictureLayer");
+            if (Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(layer).Clip is not null ||
+                GetPrivateField<Border>(viewer, "pictureEdge").Visibility != Visibility.Collapsed)
+                throw new InvalidOperationException("The app window mask remained on a desktop stream.");
+            var cursorControl = GetPrivateField<ToggleSwitch>(viewer, "controlHost");
+            cursorControl.IsOn = false;
             callbacks.Pointer!(new RemotePointer(.42, .65, true, 0));
             // Synthetic PNG sprites exercise the same shape and hotspot fields supplied by a Mac.
             await CheckCursorAsync(root, callbacks, 12, 23, 5, 12,
                 "iVBORw0KGgoAAAANSUhEUgAAAAwAAAAXCAYAAAA/ZK6/AAAAX0lEQVR4nO2U2wrAIAxDTf//nzMcumVpH7p3Dwi9JCpCHUMgSc2remjdmysmgEcEFe3GTDWeYBVeqxldWF0pNT1Phg5xDA2iI1KOocPnlXxEq5H9PXG+4Y2dsFem82tc+k9MAP3GK6kAAAAASUVORK5CYII=");
             await CheckCursorAsync(root, callbacks, 27, 14, 13, 7,
                 "iVBORw0KGgoAAAANSUhEUgAAABsAAAAOCAYAAADez2d9AAAAhElEQVR4nLWU2w7AIAhDLdn//3IXjSaMzRvDPhm0OYBoSgOR5Gh/97xEgVZ80jMASB4B6AIlEjQDYgTydBLGDxVAZEVf0kA5CbItxUmQVuZJLtE55duthAq8Kvw7IPbOLnWotLSuW/gxTTNRZdeWU3810fldcflRt2y892jf1o4x9CO+AXm0eukTDcUDAAAAAElFTkSuQmCC");
+            cursorControl.IsOn = true;
             source.SelectedIndex = 2;
             await UntilAsync(() => GetPrivateField<int>(viewer, "imageWidth") > 0, "app picture after desktop cursor checks");
             await CheckAppCursorAsync(viewer, root, callbacks);
@@ -1069,6 +1123,25 @@ public sealed partial class TestApplication
         }
     }
 
+    private static Microsoft.UI.Composition.RectangleClip CheckPictureMask(ViewerWindow viewer, bool seamless)
+    {
+        var layer = GetPrivateField<Grid>(viewer, "pictureLayer");
+        var visual = Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(layer);
+        var edge = GetPrivateField<Border>(viewer, "pictureEdge");
+        if (visual.Clip is not Microsoft.UI.Composition.RectangleClip clip ||
+            visual.BorderMode != Microsoft.UI.Composition.CompositionBorderMode.Soft ||
+            clip.Right <= clip.Left || clip.Bottom <= clip.Top || clip.TopLeftRadius.X <= 0 ||
+            edge.Visibility != (seamless ? Visibility.Collapsed : Visibility.Visible))
+            throw new InvalidOperationException("The shared picture mask or its regular viewer outline was lost.");
+        if (!seamless && (Math.Abs(Canvas.GetLeft(edge) - clip.Left) > .01 ||
+            Math.Abs(Canvas.GetTop(edge) - clip.Top) > .01 ||
+            Math.Abs(edge.Width - (clip.Right - clip.Left)) > .01 ||
+            Math.Abs(edge.Height - (clip.Bottom - clip.Top)) > .01 ||
+            Math.Abs(edge.BorderThickness.Left * layer.XamlRoot!.RasterizationScale - 1) > .01))
+            throw new InvalidOperationException("The one-pixel picture outline and mask are misaligned.");
+        return clip;
+    }
+
     private static async Task CheckScaledPlaybackAsync(ViewerWindow viewer, Grid root, ComboBox source)
     {
         var scalingFilter = GetPrivateField<ComboBox>(viewer, "scalingFilter");
@@ -1103,11 +1176,13 @@ public sealed partial class TestApplication
         root.Measure(new Size(root.Width, root.Height));
         root.Arrange(new Rect(0, 0, root.Width, root.Height));
         root.UpdateLayout();
-        var clip = GetPrivateField<Microsoft.UI.Composition.RectangleClip>(viewer, "scaledPictureCornerClip");
+        var clip = CheckPictureMask(viewer, seamless: false);
+        var layer = GetPrivateField<Grid>(viewer, "pictureLayer");
+        var origin = scaledPanel.TransformToVisual(layer).TransformPoint(new Point(0, 0));
         var expected = ViewerCornerMaskGeometry.ForPicture(scaledPanel.ActualWidth, scaledPanel.ActualHeight, 640, 360,
             ViewerPictureSize.Fit, root.XamlRoot!.RasterizationScale, false)!.Value;
         if (stageSize != new Size(stage.ActualWidth, stage.ActualHeight) ||
-            Math.Abs(clip.Right - expected.Right) > .5 || Math.Abs(clip.Bottom - expected.Bottom) > .5)
+            Math.Abs(clip.Right - origin.X - expected.Right) > .51 || Math.Abs(clip.Bottom - origin.Y - expected.Bottom) > .51)
             throw new InvalidOperationException("The video mask kept stale bounds after the surface resized in a fixed viewport.");
         scaledPanel.Width = originalSize.Width;
         scaledPanel.Height = originalSize.Height;
@@ -1116,6 +1191,9 @@ public sealed partial class TestApplication
         scalingFilter.SelectedIndex = 0;
         await UntilAsync(() => scaledPanel.Visibility == Visibility.Collapsed, "automatic scaling restore");
         await UntilAsync(() => GetPrivateField<long>(viewer, "decodedFrames") > decodedBefore, "decoded frame after automatic scaling restore");
+        var restored = CheckPictureMask(viewer, seamless: false);
+        if (restored.Right - restored.Left <= resizedWidth)
+            throw new InvalidOperationException("Automatic SDR retained the smaller swap chain mask.");
         var decodedBitmap = GetPrivateField<WriteableBitmap?>(viewer, "decodedBitmap");
         int imageWidth = GetPrivateField<int>(viewer, "imageWidth");
         int imageHeight = GetPrivateField<int>(viewer, "imageHeight");
@@ -1191,6 +1269,7 @@ public sealed partial class TestApplication
             await CheckHighPrecisionViewerAsync(viewer);
             await CheckHdrPresenterRecoveryAsync(viewer);
             var samplePicture = SetSyntheticPicture(viewer);
+            InvokePrivate(viewer, "UpdatePictureLayout");
             byte[] firstPreview = await EncodeJpegAsync(samplePicture);
             byte[] secondPreview = await EncodeJpegAsync(CreateSyntheticPicture(1));
             InvokePrivate(viewer, "AcceptWindowPreview", new RemoteImage("17", firstPreview));
@@ -1229,6 +1308,27 @@ public sealed partial class TestApplication
                 ViewerPreferences.Load(Path.Combine(transitionState, "preferences.dpapi")).UseAppIconsInWindowSwitcher != appIcons.IsOn)
                 throw new InvalidOperationException("Icon-only preview mode did not restore and persist the app icon preference.");
             await RenderAsync(root, 820, 550, Path.Combine(output, "synthetic-window-previews-icons.png"));
+            CheckPictureMask(viewer, seamless: false);
+            // Exercise the HDR panel's layout even when the test output is SDR.
+            var hdrPanel = GetPrivateField<SwapChainPanel>(viewer, "hdrPanel");
+            hdrPanel.Visibility = Visibility.Visible;
+            root.UpdateLayout();
+            CheckPictureMask(viewer, seamless: false);
+            hdrPanel.Visibility = Visibility.Collapsed;
+            root.UpdateLayout();
+            CheckPictureMask(viewer, seamless: false);
+            ApplyCatalog(viewer, Catalog(new SourceChoice(SourceKind.Window, first.Id), [second]));
+            CheckPictureMask(viewer, seamless: false);
+            ApplyCatalog(viewer, Catalog(new SourceChoice(SourceKind.Window, second.Id), [first, second]));
+            SetSyntheticPicture(viewer);
+            InvokePrivate(viewer, "UpdatePictureLayout");
+            root.UpdateLayout();
+            CheckPictureMask(viewer, seamless: false);
+            ApplyCatalog(viewer, appCatalog);
+            SetSyntheticPicture(viewer);
+            InvokePrivate(viewer, "UpdatePictureLayout");
+            root.UpdateLayout();
+            CheckPictureMask(viewer, seamless: false);
 
             var headerStyle = GetPrivateField<RadioButtons>(viewer, "seamlessHeaderStyle");
             var showIcon = GetPrivateField<ToggleSwitch>(viewer, "showStreamingIcon");
@@ -1261,6 +1361,7 @@ public sealed partial class TestApplication
                 throw new InvalidOperationException("The synthetic light video band did not produce the expected app-color title strip and readable text.");
             InvokePrivate(viewer, "SetSeamlessCommandsVisible", false);
             await RenderAsync(root, 800, 450, Path.Combine(output, "synthetic-title-strip.png"));
+            CheckPictureMask(viewer, seamless: true);
             AssertNoCustomWindowRegion(viewer);
             showIcon.IsOn = false;
             InvokePrivate(viewer, "SetSeamlessCommandsVisible", false);
@@ -1298,7 +1399,7 @@ public sealed partial class TestApplication
             var seamlessSection = GetPrivateField<Expander>(viewer, "seamlessCommandsSection");
             if (seamlessSection.Visibility != Visibility.Visible || !seamlessSection.IsExpanded ||
                 seamlessSection.Content is not StackPanel seamlessActions ||
-                !new[] { "Return to viewer", "Minimize viewer", "Restore viewer", "Close viewer", "Host menus and window actions", "Host text size", "Clipboard", "Transfer files" }
+                !new[] { "Return to viewer", "Minimize viewer", "Restore viewer", "Close viewer", "Host menus", "Host text size", "Clipboard", "Transfer files" }
                     .All(label => Children<Button>(seamlessActions).Any(button => ButtonLabel(button) == label ||
                         label == "Restore viewer" && ButtonLabel(button) == "Maximize viewer")) ||
                 !Children<ComboBox>(seamlessActions).Any(box => AutomationProperties.GetName(box) == "Window controls" && box.Items.Count == 4) ||
@@ -1349,6 +1450,7 @@ public sealed partial class TestApplication
             showIcon.IsOn = false;
             InvokePrivate(viewer, "SetSeamlessCommandsVisible", false);
             await RenderAsync(root, 800, 450, Path.Combine(output, "synthetic-floating-idle.png"));
+            CheckPictureMask(viewer, seamless: true);
             viewer.RevealSeamlessCommands();
             await RenderAsync(root, 800, 450, Path.Combine(output, "synthetic-floating-controls.png"));
             var glow = GetPrivateField<Grid>(viewer, "seamlessBackdrop");
@@ -1433,10 +1535,12 @@ public sealed partial class TestApplication
             ApplyCatalog(viewer, activeWindow);
             viewer.ToggleSeamlessMode();
             ApplyCatalog(viewer, pausedWindow);
-            var stopViewing = GetPrivateField<Button>(viewer, "stopSource");
+            var sourceMenu = (MenuFlyout)GetPrivateField<Button>(viewer, "sourceCommands").Flyout;
+            InvokePrivate(viewer, "PopulateSourceActions", sourceMenu);
+            var stopViewing = SourceMenuItem(sourceMenu, "Stop viewing");
             if (!stopViewing.IsEnabled) throw new InvalidOperationException("Stop viewing is unavailable during capture recovery.");
             DrainCommands(outbound);
-            Invoke(stopViewing);
+            InvokeSourceMenuItem(stopViewing);
             if (IsSeamless(viewer)) throw new InvalidOperationException("Stopping a paused capture did not restore the regular viewer.");
             AssertSourceCommand(outbound, new(SourceKind.None));
             ApplyCatalog(viewer, activeWindow);
@@ -1653,7 +1757,11 @@ public sealed partial class TestApplication
         double right = root.ActualWidth - bounds.Right;
         if (root.ActualWidth < 1 || content.ActualWidth < 1 || Math.Abs(left - right) > 2)
             throw new InvalidOperationException($"The landing content margins are uneven in {theme} mode.");
-        var hero = Elements<Border>(root).Single(border => border.CornerRadius == new CornerRadius(17) && border.Background is LinearGradientBrush);
+        var hero = Elements<Border>(root).Single(border => AutomationProperties.GetAutomationId(border) == "ComputersBanner");
+        var bannerVisual = Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual((Grid)hero.Parent);
+        if (bannerVisual.Clip is not Microsoft.UI.Composition.RectangleClip { TopLeftRadius.X: 17 } ||
+            bannerVisual.BorderMode != Microsoft.UI.Composition.CompositionBorderMode.Soft)
+            throw new InvalidOperationException("The opening banner must use one antialiased 17 DIP corner.");
         if (hero.BorderThickness != new Thickness(0))
             throw new InvalidOperationException("The opening card has an unexpected border stroke.");
         if (hero.BorderBrush is SolidColorBrush stroke)
@@ -1676,8 +1784,7 @@ public sealed partial class TestApplication
             Console.WriteLine($"SKIP DWM border readback: the attribute is unavailable (0x{result:X8}).");
             return;
         }
-        int expected = AppAppearance.HighContrast ? unchecked((int)0xffffffff) :
-            immersive ? unchecked((int)0xfffffffe) : 0x003f3e3e;
+        int expected = AppAppearance.HighContrast ? unchecked((int)0xffffffff) : 0x003f3e3e;
         if (actual != expected)
             throw new InvalidOperationException($"DWM border readback did not match {(immersive ? "immersive" : "normal")} mode.");
         Console.WriteLine($"PASS DWM border readback for {(immersive ? "immersive" : "normal")} mode.");

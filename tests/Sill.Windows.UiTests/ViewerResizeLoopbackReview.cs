@@ -55,6 +55,7 @@ public sealed partial class TestApplication
         await client.PairAsync("127.0.0.1", port, pairing.OpenPairingWindow(port).Code, lifetime.Token);
         var appearance = new AppPreferencesStore();
         if (ResizeNativeVisualReview) appearance.Update(new(Material: WindowMaterial.Solid));
+        appearance.Update(appearance.Current with { ComputerCards = true });
         var viewer = new ViewerWindow(client, false, state, appPreferences: appearance);
         try
         {
@@ -74,7 +75,9 @@ public sealed partial class TestApplication
             await UntilAsync(() => DwmGetWindowAttribute(handle, 14, out int cloaked, sizeof(int)) >= 0 && cloaked != 0,
                 "cloaked loopback viewer");
 
-            viewer.SelectHost(new("127.0.0.1", port, "Synthetic resize host", true));
+            var computers = GetPrivateField<ViewerHostPicker>(viewer, "hostPicker");
+            computers.UpdateHosts();
+            InvokeComputerAction(computers, 0);
             var sources = GetPrivateField<ComboBox>(viewer, "sources");
             await UntilAsync(() => host.Status.Devices == 1 && sources.Items.Count >= 3 && sources.IsEnabled,
                 "real viewer loopback connection and synthetic catalog");
@@ -129,7 +132,7 @@ public sealed partial class TestApplication
                 "An ordinary staged window resize replaced the simulated display.");
             var fittedVirtualBounds = placement.CaptureBounds;
 
-            InvokeButton(GetPrivateField<Button>(viewer, "stopSource"));
+            InvokePrivate(viewer, "StopViewing");
             await UntilAsync(() => placement.Bounds == LoopbackWindowPlacement.Original && display.Removes == 0 &&
                 !IsSeamless(viewer), "original placement with the connected display retained after stopping the source");
             sources.SelectedIndex = 2;
@@ -161,6 +164,11 @@ public sealed partial class TestApplication
             var retry = GetPrivateField<Button>(viewer, "connect");
             RequireResize(!problem.IsOpen && GetPrivateField<ViewerHostPicker>(viewer, "hostPicker").Visibility == Visibility.Visible,
                 "A local disconnect must return to the computers list.");
+            var key = client.PairedDevice("127.0.0.1", port);
+            var lastPicture = new ComputerPreviews(state, client.PairedDevices).Find(key);
+            RequireResize(lastPicture is { Width: > 0, Height: > 0 } && lastPicture.Bgra.Distinct().Take(4).Count() == 4,
+                "The card did not restore a generated picture from the authenticated session.");
+            Console.WriteLine("PASS Connect from the computer menu and protected last-session preview.");
             Interlocked.Exchange(ref interrupt, 1);
             viewer.SelectHost(new("127.0.0.1", port, "Synthetic resize host", true));
             await UntilAsync(() => GetPrivateField<object?>(viewer, "session") is null && problem.IsOpen,
@@ -175,6 +183,9 @@ public sealed partial class TestApplication
             await UntilAsync(() => host.Status.Devices == 0 && GetPrivateField<object?>(viewer, "session") is null,
                 "closing the reconnected session");
             Console.WriteLine("PASS host goodbye, reconnect with the saved identity, and intentional disconnect.");
+            InvokePrivate(viewer, "RemoveComputer", "127.0.0.1", port);
+            RequireResize(!client.IsPaired("127.0.0.1", port) && key is not null &&
+                new ComputerPreviews(state, [key]).Find(key) is null, "Forget pairing retained a saved identity or image.");
         }
         finally
         {
@@ -272,7 +283,7 @@ public sealed partial class TestApplication
             Interlocked.Increment(ref adds);
             return Task.FromResult("resize-fixture-output");
         }
-        public void Remove(Guid requestedOwner)
+        public ValueTask RemoveAsync(Guid requestedOwner)
         {
             lock (gate)
             {
@@ -282,6 +293,7 @@ public sealed partial class TestApplication
                 mode = null;
             }
             Interlocked.Increment(ref removes);
+            return ValueTask.CompletedTask;
         }
         public void Ping() { }
         public void Dispose() { }

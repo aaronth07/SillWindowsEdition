@@ -56,7 +56,16 @@ public sealed partial class TestApplication
             viewer.Content = surface;
             var group = Children<Expander>(content).Single(expander => Equals(expander.Header, "Input and sound"));
             group.IsExpanded = true;
+            await UntilAsync(() => group.IsLoaded && group.ActualHeight > 100, "expanded input settings");
+            await Task.Delay(180);
             await RenderAsync(surface, 420, 720, Path.Combine(output, "viewer-pen-stock-default.png"));
+            var command = GetPrivateField<ToggleSwitch>(viewer, "ctrlCommand");
+            var word = GetPrivateField<ToggleSwitch>(viewer, "ctrlWordDelete");
+            if (!command.IsOn || !word.IsOn || !command.IsLoaded || !word.IsLoaded)
+                throw new InvalidOperationException("Mac keyboard mappings must appear together and default on.");
+            command.IsOn = false;
+            if (!word.IsOn) throw new InvalidOperationException("The Command setting changed word deletion.");
+            command.IsOn = true;
             if (!Children<ToggleSwitch>(group).Contains(toggle) ||
                 Children<ToggleSwitch>(content).Count(control => AutomationProperties.GetName(control) == "Pen pressure and tilt") != 1 ||
                 toggle.Parent is not Grid row || row.Visibility != Visibility.Visible ||

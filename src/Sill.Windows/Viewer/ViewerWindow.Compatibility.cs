@@ -22,7 +22,9 @@ internal sealed partial class ViewerWindow
     private FrameworkElement BuildMacCompatibilitySettings()
     {
         var hosts = new ComboBox { Header = "Paired computer", HorizontalAlignment = HorizontalAlignment.Stretch };
-        var mode = SettingsControls.DropDown("Mac compatibility features", ["Follow app setting", "On for this Mac", "Off for this Mac"]);
+        SettingsControls.Describe(hosts, "Choose which paired Mac this setting applies to.");
+        var mode = SettingsControls.DropDown("Mac compatibility features", ["Follow app setting", "On for this Mac", "Off for this Mac"],
+            "Use extra features that this Mac advertises, or limit this pairing to standard Sill.");
         var detail = SettingsNote("");
         var reconnect = new Button { Content = "Reconnect to apply video settings", Visibility = Visibility.Collapsed };
         var content = new StackPanel { Spacing = 8, Children = { hosts, mode, detail, reconnect } };

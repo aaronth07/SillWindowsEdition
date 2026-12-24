@@ -10,6 +10,7 @@ using System.Windows.Forms;
 using Sill.Windows.Desktop;
 using Sill.Windows.Host;
 using Sill.Windows.Protocol;
+using Sill.Windows.Video;
 using static Sill.Windows.Tests.ProtocolTests;
 
 namespace Sill.Windows.Tests;
@@ -18,6 +19,250 @@ namespace Sill.Windows.Tests;
 // display topology and can interrupt applications running on other monitors.
 internal static class VirtualDisplayFixture
 {
+    // One attachment for a real session. This fixture is invoked explicitly and
+    // refuses to share an adapter or a desktop with another Sill instance.
+    internal static async Task RunSessionAsync(bool separate)
+    {
+        if (!OperatingSystem.IsWindows() || !DesktopSession.IsAvailable || !SingleConsoleSession())
+        {
+            Console.WriteLine("SKIP display session: an unlocked, single-user console is required.");
+            return;
+        }
+        var otherHosts = Process.GetProcessesByName("Sill.Windows");
+        try
+        {
+            if (otherHosts.Any(process => process.Id != Environment.ProcessId))
+            {
+                Console.WriteLine("SKIP display session: another Sill instance is running.");
+                return;
+            }
+        }
+        finally { foreach (var process in otherHosts) process.Dispose(); }
+
+        bool managed = DisplaySetup.Installed();
+        int existingNode = CM_Locate_DevNodeW(out _, @"SWD\SillDisplay\Monitor", 0);
+        if (existingNode != 13)
+        {
+            Console.WriteLine("SKIP display session: an owned display is present or its state is unavailable.");
+            return;
+        }
+        if (!VirtualDisplayDriver.Probe().Available)
+        {
+            Console.WriteLine("SKIP display session: no ready compatible display backend.");
+            return;
+        }
+
+        Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+        using var driver = VirtualDisplayDriver.OpenForSession(separate);
+        var catalog = new DesktopCatalog();
+        var baseline = catalog.Displays().ToArray();
+        if (baseline.Length == 0 || baseline.Count(display => display.Primary) != 1)
+        {
+            Console.WriteLine("SKIP display session: the existing desktop cannot be safely verified.");
+            return;
+        }
+        var initialPaths = Paths();
+        try
+        {
+            if (managed && initialPaths.Any(path => path.Available &&
+                AdapterPath(path.Adapter).Contains("swd#silldisplay#", StringComparison.OrdinalIgnoreCase)))
+            {
+                Console.WriteLine("SKIP display session: the managed adapter already has an output.");
+                return;
+            }
+            if (!managed)
+            {
+                string device = DeviceKey(driver.DevicePath);
+                if (initialPaths.Any(path => path.Available && DeviceKey(AdapterPath(path.Adapter)) == device))
+                {
+                    Console.WriteLine("SKIP display session: the SudoVDA adapter already has an output.");
+                    return;
+                }
+            }
+        }
+        catch (Exception error) when (error is IOException or Win32Exception)
+        {
+            Console.WriteLine("SKIP display session: adapter ownership could not be established.");
+            return;
+        }
+
+        Console.WriteLine($"Display session: {(managed ? "managed" : "SudoVDA")}, separate={separate}.");
+        var owner = Guid.NewGuid();
+        Process? fixture = null;
+        SharedWindowSize? sizing = null;
+        DesktopWindow? window = null;
+        Rectangle original = default;
+        (long Adapter, uint Target)? target = null;
+        using var watchdogStop = new CancellationTokenSource();
+        Task? watchdog = null;
+        var errors = new List<Exception>();
+        try
+        {
+            string name;
+            try { name = await driver.AddAsync(owner, new VirtualDisplayMode(1280, 720), default); }
+            finally { target = driver.OwnedTarget; }
+            watchdog = Task.Run(async () =>
+            {
+                using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(100));
+                while (await timer.WaitForNextTickAsync(watchdogStop.Token)) driver.Ping();
+            });
+            Check(target.HasValue && driver.ActivatedMode.HasValue, "the owned output has a target and active mode");
+            var mode = driver.ActivatedMode!.Value;
+            var output = catalog.ResolveDisplay(name) ?? throw new IOException("The owned output is unavailable.");
+
+            void VerifySession()
+            {
+                driver.VerifyOutput(owner);
+                var displays = catalog.Displays().ToArray();
+                Check(driver.OwnedTarget == target && driver.ActivatedMode == mode,
+                    "the owned output identity and mode remain stable");
+                Check(displays.Length == baseline.Length + 1 &&
+                    displays.Count(display => string.Equals(display.Id, name, StringComparison.OrdinalIgnoreCase)) == 1,
+                    "exactly one output is attached");
+                VerifyBaseline(catalog, baseline, name);
+                Check(!displays.Single(display => string.Equals(display.Id, name, StringComparison.OrdinalIgnoreCase)).Primary,
+                    "the owned output does not become primary");
+                if (separate) Check(VirtualDisplayDriver.Separated(displays, name), "the owned output has no shared edge or corner");
+            }
+            VerifySession();
+            Console.WriteLine($"PASS {(managed ? "Sill" : "SudoVDA")} display attached at {output.Bounds}, {mode.Fps} Hz, existing layout preserved.");
+
+            fixture = StartWindow(baseline.First(display => display.Primary).Bounds);
+            string? ready = await fixture.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            Check(long.TryParse(ready, CultureInfo.InvariantCulture, out long handle), "generated window reports its handle");
+            await UntilAsync(() =>
+            {
+                window = catalog.RefreshWindows().SingleOrDefault(item => item.Handle == (nint)handle && item.ProcessId == fixture.Id);
+                return window is not null;
+            }, "generated window enters the production catalog");
+            original = window!.Bounds;
+            sizing = new SharedWindowSize(catalog);
+            bool blue = false;
+            foreach (var viewport in new[] { new Viewport(800, 600, 1, 60), new Viewport(600, 800, 1, 60), new Viewport(1000, 700, 1, 60) })
+            {
+                sizing.Apply(window.Id, viewport, output.Bounds);
+                await UntilAsync(() => sizing.IsWithin(window.Id, output.Bounds), "the generated window stages on the owned output");
+                Check(sizing.HasStage && GetForegroundWindow() != window.Handle, "staging remains nonactivating");
+                VerifySession();
+                // The sample is visible only on the owned display. Check both
+                // capture paths in memory, alternating colors to catch stale frames.
+                blue = !blue;
+                await SetFixtureAsync(fixture, blue ? "blue" : "green");
+                await CheckPictureAsync(new(CaptureTargetKind.Window, window.Handle, (uint)fixture.Id), blue);
+                await CheckPictureAsync(new(CaptureTargetKind.Monitor, output.Handle), blue);
+                await SetFixtureAsync(fixture, "hide");
+                await UntilAsync(() => sizing.Restore() && catalog.ResolveWindow(window.Id)?.Bounds == original,
+                    "the generated window returns to its original frame");
+                VerifySession();
+            }
+            Console.WriteLine("PASS viewport staging, live window and monitor pixels, restoration, identity and mode.");
+        }
+        catch (Exception error) { errors.Add(error); }
+        finally
+        {
+            try
+            {
+                if (sizing is not null && window is not null)
+                    await UntilAsync(() => sizing.RestoreAfterSharing() && catalog.ResolveWindow(window.Id)?.Bounds == original,
+                        "the generated window is restored before display removal");
+            }
+            catch (Exception error) { errors.Add(error); }
+            try
+            {
+                if (fixture is not null)
+                {
+                    try
+                    {
+                        if (!fixture.HasExited)
+                        {
+                            await fixture.StandardInput.WriteLineAsync("close");
+                            await fixture.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                        }
+                        Check(fixture.ExitCode == 0, "the generated window exits cleanly");
+                    }
+                    finally
+                    {
+                        if (!fixture.HasExited) { fixture.Kill(entireProcessTree: true); await fixture.WaitForExitAsync(); }
+                        fixture.Dispose();
+                    }
+                }
+            }
+            catch (Exception error) { errors.Add(error); }
+            try
+            {
+                await watchdogStop.CancelAsync();
+                if (watchdog is not null)
+                    try { await watchdog; }
+                    catch (OperationCanceledException) when (watchdogStop.IsCancellationRequested) { }
+            }
+            catch (Exception error) { errors.Add(error); }
+            try { await driver.RemoveAsync(owner); }
+            catch (Exception error) { errors.Add(error); }
+            try
+            {
+                await UntilAsync(() => SameBaseline(catalog.Displays(), baseline) &&
+                    (!target.HasValue || !Paths().Any(path => path.Available && (path.Adapter, path.Target) == target.Value)) &&
+                    (!managed || CM_Locate_DevNodeW(out _, @"SWD\SillDisplay\Monitor", 0) == 13),
+                    "the owned output is removed and the original layout is restored");
+            }
+            catch (Exception error) { errors.Add(error); }
+        }
+        if (errors.Count != 0) throw new AggregateException("Display session fixture failed or cleanup was incomplete.", errors);
+        Console.WriteLine("PASS display removed and original layout preserved.");
+    }
+
+    private static async Task SetFixtureAsync(Process fixture, string command)
+    {
+        await fixture.StandardInput.WriteLineAsync(command);
+        Check(await fixture.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(3)) == command,
+            "the test window acknowledged the requested picture");
+    }
+
+    private static async Task CheckPictureAsync(CaptureTarget target, bool blue)
+    {
+        using var capture = new GdiCaptureWorker.GdiCapture(target, new VideoProfile(320, 180, 30, 1_000_000));
+        await UntilAsync(() =>
+        {
+            capture.Capture();
+            int matches = 0;
+            for (int p = 0; p < capture.Pixels.Length; p += 4)
+                if (capture.Pixels[p + (blue ? 0 : 1)] > 200 && capture.Pixels[p + (blue ? 1 : 0)] < 60 &&
+                    capture.Pixels[p + 2] < 60 && ++matches > 500) return true;
+            return false;
+        }, $"the {target.Kind} capture contains the current sample color");
+    }
+
+    private static bool SingleConsoleSession()
+    {
+        uint console = WTSGetActiveConsoleSessionId();
+        using var current = Process.GetCurrentProcess();
+        if (console == uint.MaxValue || current.SessionId != (long)console ||
+            !WTSEnumerateSessionsW(0, 0, 1, out nint sessions, out int count)) return false;
+        try
+        {
+            if (count < 1 || count > 1024) return false;
+            int active = 0;
+            int size = Marshal.SizeOf<WtsSessionInfo>();
+            for (int i = 0; i < count; i++)
+            {
+                var item = Marshal.PtrToStructure<WtsSessionInfo>(sessions + i * size);
+                if (item.State == 0 && ++active > 1) return false;
+                if (item.State == 0 && item.SessionId != console) return false;
+            }
+            return active == 1;
+        }
+        finally { WTSFreeMemory(sessions); }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WtsSessionInfo { internal uint SessionId; internal nint StationName; internal int State; }
+    [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern bool WTSEnumerateSessionsW(nint server, int reserved, int version, out nint sessions, out int count);
+    [DllImport("wtsapi32.dll")] private static extern void WTSFreeMemory(nint memory);
+    [DllImport("kernel32.dll", ExactSpelling = true)] private static extern uint WTSGetActiveConsoleSessionId();
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int CM_Locate_DevNodeW(out uint node, string id, uint flags);
+
     internal static async Task RunAsync()
     {
         if (!OperatingSystem.IsWindows() || !DesktopSession.IsAvailable)
@@ -105,7 +350,7 @@ internal static class VirtualDisplayFixture
                             "staged fixture restores before owned display resize");
                         if (!await driver.TryChangeModeAsync(owner, mode, default))
                         {
-                            driver.Remove(owner);
+                            await driver.RemoveAsync(owner);
                             await UntilAsync(() => !Paths().Any(path => path.Available &&
                                 (ownedTargets.Contains((path.Adapter, path.Target)) || DeviceKey(AdapterPath(path.Adapter)) == device)),
                                 "the first owned driver target disconnects before resize");
@@ -123,7 +368,7 @@ internal static class VirtualDisplayFixture
                 }
                 Console.WriteLine("PASS production app staging, 1280x720 to 1600x900 display resize, and restoration");
 
-                driver.Remove(owner);
+                await driver.RemoveAsync(owner);
                 await UntilAsync(() => SameBaseline(catalog.Displays(), baseline), "direct driver lifecycle releases its owned display");
                 await watchdogStop.CancelAsync();
                 try { await watchdog; }
@@ -198,7 +443,7 @@ internal static class VirtualDisplayFixture
                     {
                         for (int attempt = 0; ; attempt++)
                         {
-                            try { driver.Remove(cleanupOwner); break; }
+                            try { await driver.RemoveAsync(cleanupOwner); break; }
                             catch (Exception error) when (attempt < 2 && error is IOException or Win32Exception) { await Task.Delay(100); }
                         }
                     }
@@ -230,7 +475,18 @@ internal static class VirtualDisplayFixture
         form.Shown += (_, _) => { Console.WriteLine((long)form.Handle); Console.Out.Flush(); };
         _ = Task.Run(async () =>
         {
-            await Console.In.ReadLineAsync();
+            while (await Console.In.ReadLineAsync() is string command && command is "blue" or "green" or "hide")
+            {
+                if (form.IsDisposed) return;
+                form.Invoke(() =>
+                {
+                    form.BackColor = command == "blue" ? Color.Blue : Color.Lime;
+                    form.Opacity = command == "hide" ? 0 : 1;
+                    form.Refresh();
+                });
+                Console.WriteLine(command);
+                Console.Out.Flush();
+            }
             if (!form.IsDisposed) form.BeginInvoke(() => form.Close());
         });
         // The child exits on parent-pipe EOF or a bounded lifetime after parent loss.
@@ -264,7 +520,7 @@ internal static class VirtualDisplayFixture
         }
         public Task<bool> TryChangeModeAsync(Guid owner, VirtualDisplayMode mode, CancellationToken token) =>
             driver.TryChangeModeAsync(owner, mode, token);
-        public void Remove(Guid owner) => driver.Remove(owner);
+        public ValueTask RemoveAsync(Guid owner) => driver.RemoveAsync(owner);
         public void Ping() => driver.Ping();
         public void VerifyOutput(Guid owner) => driver.VerifyOutput(owner);
         public void Dispose() { }

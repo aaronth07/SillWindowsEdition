@@ -62,6 +62,8 @@ public sealed partial class TestApplication
                 if (capture is null)
                 {
                     await RenderWithThemeBackgroundAsync(root, width, height, FileName(name));
+                    if (name is "computers" or "viewer" or "seamless" or "seamless-hover")
+                        await RenderOnDesktopAsync(root, width, height, FileName(name + "-desktop"));
                     return;
                 }
                 await Task.Delay(delay, session.Token);
@@ -105,7 +107,8 @@ public sealed partial class TestApplication
             SetPrivateField(viewer, "hdrCapability", ViewerHdrCapability.Requested);
             var apps = new RemoteWindow[]
             {
-                new(1, "Harbor walk", "Notebook", "org.example.notebook", SampleDocument.Width, SampleDocument.Height),
+                // Standard Sill reports logical points, with a separate Retina video size.
+                new(1, "Harbor walk", "Notebook", "org.example.notebook", SampleDocument.Width / 2, SampleDocument.Height / 2),
                 new(2, "Ferry times", "Notebook", "org.example.notebook", SampleDocument.Width, SampleDocument.Height),
                 new(3, "The inlet", "Gallery", "org.example.gallery", SampleDocument.Width, SampleDocument.Height)
             };
@@ -155,6 +158,10 @@ public sealed partial class TestApplication
                 viewer.AppWindow.Resize(new(w, (int)(w * .625)));
             }
             await Snap("seamless", 1008, 630, 440);
+            var toolbar = Field<ViewerWindow.TitlebarBand>("titlebarBand");
+            RequireResize(toolbar.ClearAt(new(320d / 840, 23d / 525)) &&
+                !toolbar.ClearAt(new(723d / 840, 23d / 525)) && !toolbar.ClearAt(new(39d / 840, 23d / 525)),
+                "The sample Mac toolbar must allow a local drag without taking the search or window buttons.");
             if (capture is not null) CheckNativeDwmBorderAttribute(viewer, immersive: true);
             viewer.RevealFloatingTouchControls();
             if (capture is not null)

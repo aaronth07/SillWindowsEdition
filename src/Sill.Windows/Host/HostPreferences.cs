@@ -8,7 +8,7 @@ namespace Sill.Windows.Host;
 
 internal sealed record HostPreferences(StreamSettings Settings, bool ShareClipboard = false, bool FitSharedWindows = true,
     bool HardwareEncoding = true, string? AudioEndpoint = null, bool ClipboardImages = false, bool ShareFiles = false,
-    bool HighResolutionDisplay = false)
+    bool HighResolutionDisplay = false, int PointerSpeed = 10, bool TouchInput = false, bool SeparateDisplays = false)
 {
     internal static HostPreferences Default => new(new StreamSettings());
 
@@ -18,7 +18,8 @@ internal sealed record HostPreferences(StreamSettings Settings, bool ShareClipbo
             Settings.CaptureScale, Settings.PrioritizeSpeed, Settings.SendAudio, Settings.VirtualDesktop, Settings.VirtualDisplay,
             Settings.VideoCodec, Settings.VideoBitDepth, Settings.Chroma444, Settings.AudioCodec, Settings.AudioChannels,
             Settings.VirtualDesktopApps)),
-        AudioEndpoint = AudioEndpoints.ValidId(AudioEndpoint) ? AudioEndpoint : null
+        AudioEndpoint = AudioEndpoints.ValidId(AudioEndpoint) ? AudioEndpoint : null,
+        PointerSpeed = PointerSpeed is >= 2 and <= 30 ? PointerSpeed : 10
     };
 }
 

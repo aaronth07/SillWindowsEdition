@@ -156,7 +156,7 @@ internal static class SecretFile
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }
 
-    private static byte[] Transform(byte[] value, bool protect)
+    private static unsafe byte[] Transform(byte[] value, bool protect)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Persistent identity storage requires Windows DPAPI.");
         var input = new DataBlob { Length = value.Length, Data = Marshal.AllocHGlobal(value.Length) };
@@ -168,9 +168,17 @@ internal static class SecretFile
                              : CryptUnprotectData(ref input, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 1, out output);
             if (!ok) throw new CryptographicException("Windows could not protect or read the saved identity.", new Win32Exception(Marshal.GetLastWin32Error()));
             try { var result = new byte[output.Length]; Marshal.Copy(output.Data, result, 0, result.Length); return result; }
-            finally { for (int i = 0; i < output.Length; i++) Marshal.WriteByte(output.Data, i, 0); LocalFree(output.Data); }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(new Span<byte>((void*)output.Data, output.Length));
+                LocalFree(output.Data);
+            }
         }
-        finally { for (int i = 0; i < input.Length; i++) Marshal.WriteByte(input.Data, i, 0); Marshal.FreeHGlobal(input.Data); }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(new Span<byte>((void*)input.Data, input.Length));
+            Marshal.FreeHGlobal(input.Data);
+        }
     }
 
     [StructLayout(LayoutKind.Sequential)] private struct DataBlob { public int Length; public IntPtr Data; }

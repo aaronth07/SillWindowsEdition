@@ -7,6 +7,7 @@ using System.Security.Principal;
 using System.Text;
 using System.Diagnostics;
 using System.ComponentModel;
+using System.Reflection;
 
 namespace Sill.Windows;
 
@@ -20,6 +21,9 @@ internal enum AppLaunchKind : byte { Normal = 1, Viewer = 2, PairDevice = 3, Hos
 internal sealed class AppInstance : IDisposable
 {
     private static readonly int BuildVersion = EncodeVersion(typeof(AppInstance).Assembly.GetName().Version!);
+    internal static string DisplayVersion { get; } =
+        typeof(AppInstance).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+')[0]
+        ?? typeof(AppInstance).Assembly.GetName().Version!.ToString(3);
     private static int EncodeVersion(Version value) => (value.Major << 20) | (value.Minor << 10) | value.Build;
     private readonly FileStream lease;
     private readonly string pipeName;
@@ -153,8 +157,7 @@ internal sealed class AppInstance : IDisposable
     internal static string DescribeVersionConflict(Version? activeVersion)
     {
         string active = activeVersion is null ? "Another version of Sill" : $"Sill {activeVersion.ToString(3)}";
-        string requested = typeof(AppInstance).Assembly.GetName().Version!.ToString(3);
-        return $"{active} is still running. You opened Sill {requested}. " +
+        return $"{active} is still running. You opened Sill {DisplayVersion}. " +
             "Right-click the Sill icon in the notification area, choose Quit Sill, then open this build again.";
     }
 

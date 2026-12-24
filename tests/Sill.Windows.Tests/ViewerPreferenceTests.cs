@@ -9,6 +9,7 @@ internal static class ViewerPreferenceTests
 {
     internal static void Run()
     {
+        ViewerKeyboardTests.Run();
         Check(ViewerGeometry.MapPointer(new(500, 250), 1000, 1000, 2000, 1000, ViewerPictureSize.Fit, 1, false) == new ViewPoint(.5, 0), "fit aligns clicks with the top edge");
         Check(ViewerGeometry.MapPointer(new(500, 100), 1000, 1000, 2000, 1000, ViewerPictureSize.Fit, 1, false) == null, "letterbox bars do not forward clicks");
         Check(ViewerGeometry.MapPointer(new(0, 500), 1000, 1000, 2000, 1000, ViewerPictureSize.Fill, 1, false) == new ViewPoint(.25, .5), "fill maps the cropped image");
@@ -62,6 +63,13 @@ internal static class ViewerPreferenceTests
             string path = Path.Combine(folder.FullName, "preferences.dpapi");
             Check(ViewerPreferences.Load(path) == new ViewerPreferences(),
                 "viewer defaults to window thumbnails");
+            foreach (bool command in new[] { true, false })
+            {
+                new ViewerPreferences(CtrlSendsCommand: command, CtrlBackspaceDeletesWord: !command).Save(path);
+                var loaded = ViewerPreferences.Load(path);
+                Check(loaded.CtrlSendsCommand == command && loaded.CtrlBackspaceDeletesWord != command,
+                    "keyboard mappings save independently");
+            }
             var expected = new ViewerPreferences(2, 1, 3, true, false, false, 2, true, 5, true);
             expected.Save(path);
             Check(ViewerPreferences.Load(path) == expected,

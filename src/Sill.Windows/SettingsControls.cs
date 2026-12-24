@@ -6,6 +6,14 @@ namespace Sill.Windows;
 
 internal static class SettingsControls
 {
+    internal static void Describe(FrameworkElement control, string help)
+    {
+        ToolTipService.SetToolTip(control, help);
+        AutomationProperties.SetHelpText(control, help);
+        if (control is RadioButtons group)
+            foreach (var choice in group.Items.OfType<RadioButton>()) Describe(choice, help);
+    }
+
     internal static Grid Row(string label, Control value, string help)
     {
         var row = new Grid { ColumnSpacing = 8, MinHeight = 36 };
@@ -34,8 +42,8 @@ internal static class SettingsControls
         }
         value.VerticalAlignment = VerticalAlignment.Center;
         AutomationProperties.SetName(value, label);
-        AutomationProperties.SetHelpText(value, help);
-        ToolTipService.SetToolTip(value, help);
+        Describe(value, help);
+        ToolTipService.SetToolTip(name, help);
         Grid.SetColumn(value, 1);
         row.Children.Add(name);
         row.Children.Add(value);
@@ -57,12 +65,12 @@ internal static class SettingsControls
         return row;
     }
 
-    internal static Grid SwitchRow(ToggleSwitch value) => Preference(value);
+    internal static Grid SwitchRow(ToggleSwitch value, string? help = null) => Preference(value, help: help);
 
-    internal static Grid Preference(ToggleSwitch toggle, TextBlock? description = null)
+    internal static Grid Preference(ToggleSwitch toggle, TextBlock? description = null, string? help = null)
     {
         string title = (string)toggle.Header;
-        var row = Row(title, toggle, description?.Text ?? title);
+        var row = Row(title, toggle, help ?? description?.Text ?? title);
         var label = (TextBlock)row.Children[0];
         if (description != null)
         {
@@ -70,17 +78,40 @@ internal static class SettingsControls
             row.Children.RemoveAt(0);
             row.Children.Insert(0, new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center,
                 Children = { label, description } });
-            AutomationProperties.SetHelpText(toggle, "");
+            if (help is null) AutomationProperties.SetHelpText(toggle, "");
             AutomationProperties.GetDescribedBy(toggle).Add(description);
-            ToolTipService.SetToolTip(toggle, null);
+            if (help is null)
+            {
+                // The description can change, for example after a failed startup registration.
+                void SyncTip()
+                {
+                    ToolTipService.SetToolTip(toggle, description.Text);
+                    ToolTipService.SetToolTip(label, description.Text);
+                }
+                SyncTip();
+                description.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => SyncTip());
+            }
         }
         return row;
     }
 
-    internal static ComboBox DropDown(string header, string[] choices) => new()
+    internal static ComboBox DropDown(string header, string[] choices, string? help = null, string[]? optionHelp = null)
     {
-        Header = header, ItemsSource = choices, HorizontalAlignment = HorizontalAlignment.Stretch
-    };
+        var box = new ComboBox { Header = header, HorizontalAlignment = HorizontalAlignment.Stretch };
+        if (optionHelp is null) box.ItemsSource = choices;
+        else
+        {
+            if (optionHelp.Length != choices.Length) throw new ArgumentException("Each choice needs a description.", nameof(optionHelp));
+            for (int i = 0; i < choices.Length; i++)
+            {
+                var item = new ComboBoxItem { Content = choices[i] };
+                Describe(item, optionHelp[i]);
+                box.Items.Add(item);
+            }
+        }
+        if (help is not null) Describe(box, help);
+        return box;
+    }
 
     internal static RadioButtons Choices(string title, params string[] labels)
     {
@@ -108,7 +139,7 @@ internal static class SettingsControls
     internal static void OnChoiceChanged(ComboBox choices, Action changed)
         => choices.SelectionChanged += (_, _) => changed();
 
-    internal static Slider Slider(string title, double minimum, double maximum, double step = 1)
+    internal static Slider Slider(string title, double minimum, double maximum, double step = 1, string? help = null)
     {
         var slider = new Slider
         {
@@ -116,6 +147,7 @@ internal static class SettingsControls
             SmallChange = step, LargeChange = step * 5, IsThumbToolTipEnabled = false
         };
         AutomationProperties.SetName(slider, title);
+        if (help is not null) Describe(slider, help);
         return slider;
     }
 
@@ -134,12 +166,18 @@ internal static class SettingsControls
         header.Children.Add(title);
         Grid.SetColumn(label, 1);
         header.Children.Add(label);
+        if (ToolTipService.GetToolTip(slider) is string help) ToolTipService.SetToolTip(header, help);
+        void UpdateValue()
+        {
+            if (ToolTipService.GetToolTip(slider) is string) AutomationProperties.SetItemStatus(slider, label.Text);
+            else AutomationProperties.SetHelpText(slider, label.Text);
+        }
         slider.ValueChanged += (_, args) =>
         {
             label.Text = format(args.NewValue);
-            AutomationProperties.SetHelpText(slider, label.Text);
+            UpdateValue();
         };
-        AutomationProperties.SetHelpText(slider, label.Text);
+        UpdateValue();
         return new StackPanel { Spacing = 2, Children = { header, slider } };
     }
 }

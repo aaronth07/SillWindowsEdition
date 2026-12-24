@@ -5,9 +5,11 @@ using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Shapes;
 using Windows.Foundation;
 using Windows.Graphics.Imaging;
+using Windows.UI.ViewManagement;
 using Sill.Windows.Protocol;
 
 namespace Sill.Windows.Viewer;
@@ -123,7 +125,7 @@ internal sealed class RemoteViewport : ContentControl
 internal static class ViewerCursorPolicy
 {
     internal static bool UsesHostCursor(SourceKind source, bool directlyHovered, bool canControl = true)
-        => source == SourceKind.Desktop || source == SourceKind.Window && (!directlyHovered || !canControl);
+        => source is SourceKind.Desktop or SourceKind.Window && (directlyHovered || !canControl);
 
     internal static bool ShouldAcceptHostPosition(int heldButtonCount, long seenInput, long sentInputCount)
         => heldButtonCount == 0 && seenInput >= sentInputCount;
@@ -189,8 +191,8 @@ internal sealed partial class ViewerWindow
     private RemotePointer? latestRemotePointer;
     private RemoteCursor? displayedRemoteCursor;
     private Point? hostCursorPosition;
-    private bool pointerInsideStage, decodingCursor;
-    private bool hostReportedOutside;
+    private readonly Storyboard cursorExit = new();
+    private bool fadingCursor, decodingCursor;
     private long cursorGeneration, sentInputCount;
 
     private void ConfigureRemoteCursor(Grid video)
@@ -204,20 +206,34 @@ internal sealed partial class ViewerWindow
             cursorLayer.Clip = new RectangleGeometry { Rect = new Rect(0, 0, Math.Max(0, video.ActualWidth), Math.Max(0, video.ActualHeight)) };
             UpdateRemoteCursorPosition();
         };
-        stage.PointerEntered += (_, args) =>
+        var fade = new DoubleAnimation { To = 0, Duration = TimeSpan.FromMilliseconds(90) };
+        Storyboard.SetTarget(fade, cursorLayer);
+        Storyboard.SetTargetProperty(fade, "Opacity");
+        cursorExit.Children.Add(fade);
+        cursorExit.Completed += (_, _) => { if (fadingCursor) HideCursorLayer(); };
+        Activated += (_, args) =>
         {
-            if (args.Pointer.PointerDeviceType != PointerDeviceType.Mouse) return;
-            pointerInsideStage = true;
-            lastPointer = args.GetCurrentPoint(stage).Position;
+            if (args.WindowActivationState == WindowActivationState.Deactivated)
+            {
+                UpdateRemoteCursorPositionCore(false);
+                return;
+            }
             UpdateRemoteCursorPosition();
+            // WinUI may replace the cursor again as activation finishes.
+            DispatcherQueue.TryEnqueue(UpdateRemoteCursorPosition);
         };
-        stage.PointerMoved += (_, args) =>
+        stage.GotFocus += (_, _) => UpdateRemoteCursorPosition();
+        stage.PointerEntered += RefreshMouseCursor;
+        stage.PointerPressed += RefreshMouseCursor;
+        stage.PointerReleased += RefreshMouseCursor;
+        stage.PointerCaptureLost += RefreshMouseCursor;
+        stage.PointerExited += RefreshMouseCursor;
+        stage.PointerCanceled += RefreshMouseCursor;
+
+        void RefreshMouseCursor(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs args)
         {
-            if (args.Pointer.PointerDeviceType != PointerDeviceType.Mouse) return;
-            lastPointer = args.GetCurrentPoint(stage).Position;
-            RememberLocalCursorPosition();
-        };
-        stage.PointerExited += (_, _) => { pointerInsideStage = false; UpdateRemoteCursorPosition(); };
+            if (args.Pointer.PointerDeviceType == PointerDeviceType.Mouse) UpdateRemoteCursorPosition();
+        }
     }
 
     private void AcceptRemotePointer(RemotePointer pointer)
@@ -225,27 +241,18 @@ internal sealed partial class ViewerWindow
         titlebarPointer = pointer;
         long seen = pointer.Seen ?? 0;
         long sent = Volatile.Read(ref sentInputCount);
-        if (seen < sent) return;
-        if (pointer.Inside == false)
-        {
+        if (seen >= sent && pointer.Inside == false)
             hostCursorPosition = null;
-            hostReportedOutside = true;
-            UpdateRemoteCursorPosition();
-            return;
-        }
-        if (!ViewerCursorPolicy.ShouldAcceptHostPosition(heldButtons.Count,
-            seen, sent)) return;
-        hostCursorPosition = pointer.Inside == true && pointer.X is { } x && pointer.Y is { } y &&
-            double.IsFinite(x) && double.IsFinite(y) && x is >= 0 and <= 1 && y is >= 0 and <= 1 ? new Point(x, y) : null;
-        if (hostCursorPosition is not null) hostReportedOutside = false;
+        else if (ViewerCursorPolicy.ShouldAcceptHostPosition(heldButtons.Count, seen, sent))
+            hostCursorPosition = pointer.Inside == true && pointer.X is { } x && pointer.Y is { } y &&
+                double.IsFinite(x) && double.IsFinite(y) && x is >= 0 and <= 1 && y is >= 0 and <= 1 ? new Point(x, y) : null;
         UpdateRemoteCursorPosition();
     }
 
     private async void PumpRemoteCursor()
     {
-        UpdateRemoteCursorPosition();
-        SynchronizeLocalCursor();
         if (Interlocked.Exchange(ref latestRemotePointer, null) is { } pointer) AcceptRemotePointer(pointer);
+        else UpdateRemoteCursorPosition();
         if (locked || session is null) { Interlocked.Exchange(ref latestRemoteCursor, null); return; }
         if (decodingCursor || Interlocked.Exchange(ref latestRemoteCursor, null) is not { } cursor || !ViewerCursorGeometry.ValidShape(cursor)) return;
         decodingCursor = true;
@@ -257,6 +264,7 @@ internal sealed partial class ViewerWindow
             displayedRemoteCursor = cursor;
             cursorImage.Source = bitmap;
             cursorImage.Width = cursor.Width; cursorImage.Height = cursor.Height;
+            if (fadingCursor) HideCursorLayer();
             cursorImage.Visibility = Visibility.Visible;
             cursorArrow.Visibility = Visibility.Collapsed;
             UpdateRemoteCursorPosition();
@@ -265,27 +273,22 @@ internal sealed partial class ViewerWindow
         finally { decodingCursor = false; }
     }
 
-    private void RememberLocalCursorPosition()
-    {
-        if (CanControl && IsPicturePoint(lastPointer) && Position(lastPointer, false) is { } normalized)
-        {
-            hostCursorPosition = normalized;
-            hostReportedOutside = false;
-        }
-    }
-
     private bool IsPicturePoint(Point point) => ViewerCursorGeometry.ContainsPicturePoint(point,
         stage.ActualWidth, stage.ActualHeight, imageWidth, imageHeight, EffectivePictureSize,
         stage.XamlRoot?.RasterizationScale ?? 1, sources.SelectedItem is SourceRow { Source.Kind: SourceKind.Window }, isSeamless);
 
     private bool IsDirectlyHoveringPicture()
     {
-        if (!pointerInsideStage || windowClosed || locked || session is null || outbound is null || imageWidth <= 0 || imageHeight <= 0 ||
+        // Alt+Tab and capture changes need not produce PointerEntered or PointerMoved.
+        if (!CanControl || PictureResetIsPending || session is null || sourceRequest is not null ||
+            inNativeMoveSize || finderDrag is not null || touch.Count != 0 || pen.IsDown ||
             GetForegroundWindow() != WindowHandle || !GetCursorPos(out var point)) return false;
         nint hit = WindowFromPoint(point);
         if ((hit != WindowHandle && !IsChild(WindowHandle, hit)) || !ViewerChromeNative.IsClientPoint(WindowHandle, point.X, point.Y)) return false;
         if (!ScreenToClient(WindowHandle, ref point)) return false;
-        double scale = interfaceRoot.XamlRoot?.RasterizationScale ?? 1;
+        if (interfaceRoot.XamlRoot is not { } root || VisualTreeHelper.GetOpenPopupsForXamlRoot(root)
+            .Any(popup => popup.IsLightDismissEnabled || popup.Child is FlyoutPresenter or MenuFlyoutPresenter)) return false;
+        double scale = root.RasterizationScale;
         var rootPoint = new Point(point.X / scale, point.Y / scale);
         if (PicturePointAt(rootPoint) is not { } hovered) return false;
         lastPointer = hovered;
@@ -303,21 +306,9 @@ internal sealed partial class ViewerWindow
 
     private void SynchronizeLocalCursor()
     {
-        if (!pointerInsideStage || session is null || outbound is null) return;
+        // Reapply only after a fresh client and picture hit, even if ProtectedCursor is unchanged.
         nint desired = stage.UsesTransparentCursor ? 0 : LoadCursorW(0, stage.UsesTextCursor ? 32513 : 32512);
-        if ((desired == 0 && !stage.UsesTransparentCursor) || GetCursor() == desired ||
-            GetForegroundWindow() != WindowHandle || !GetCursorPos(out var point)) return;
-        // WinUI can restore the native cursor when its visual tree changes under a stationary pointer.
-        // Verify the current hit so a menu, resize border or another window keeps its own cursor.
-        nint hit = WindowFromPoint(point);
-        if (hit != WindowHandle && !IsChild(WindowHandle, hit)) return;
-        if (!ViewerChromeNative.IsClientPoint(WindowHandle, point.X, point.Y)) return;
-        if (!ScreenToClient(WindowHandle, ref point)) return;
-        double scale = interfaceRoot.XamlRoot?.RasterizationScale ?? 1;
-        var position = new Point(point.X / scale, point.Y / scale);
-        DependencyObject? element = VisualTreeHelper.FindElementsInHostCoordinates(position, interfaceRoot).FirstOrDefault();
-        while (element is not null && element != stage) element = VisualTreeHelper.GetParent(element);
-        if (element == stage) _ = SetCursor(desired);
+        if ((desired != 0 || stage.UsesTransparentCursor) && GetCursor() != desired) _ = SetCursor(desired);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -348,9 +339,8 @@ internal sealed partial class ViewerWindow
         titlebarPress = null;
         selectingTitlebarText = false;
         hostCursorPosition = null;
-        hostReportedOutside = false;
         Interlocked.Exchange(ref latestRemotePointer, null);
-        cursorLayer.Visibility = Visibility.Collapsed;
+        HideCursorLayer();
         stage.SetRemoteCursorVisible(false);
         if (!clearShape) return;
         cursorGeneration++;
@@ -364,31 +354,60 @@ internal sealed partial class ViewerWindow
 
     private void UpdateRemoteCursorPosition()
     {
-        UpdateRemoteCursorPositionCore(IsDirectlyHoveringPicture());
+        if (windowClosed) return;
+        bool hovered = IsDirectlyHoveringPicture();
+        UpdateRemoteCursorPositionCore(hovered);
+        if (hovered) SynchronizeLocalCursor();
+    }
+
+    private void HideCursorLayer(bool fade = false)
+    {
+        if (fade && cursorLayer.Visibility == Visibility.Visible)
+        {
+            if (fadingCursor) return;
+            if (!accessibilitySettings.HighContrast && new UISettings().AnimationsEnabled)
+            {
+                fadingCursor = true;
+                cursorExit.Begin();
+                return;
+            }
+        }
+        cursorLayer.Visibility = Visibility.Collapsed;
+        CancelCursorExit();
+    }
+
+    private void CancelCursorExit()
+    {
+        if (!fadingCursor) return;
+        fadingCursor = false;
+        cursorExit.Stop();
     }
 
     private void UpdateRemoteCursorPositionCore(bool directlyHovered)
     {
         SourceKind source = (sources.SelectedItem as SourceRow)?.Source.Kind ?? SourceKind.None;
-        bool available = !hostReportedOutside && !locked && outbound is not null && imageWidth > 0 && imageHeight > 0 &&
-            ViewerCursorPolicy.UsesHostCursor(source, directlyHovered, CanControl);
+        bool available = !PictureResetIsPending && session is not null && outbound is not null &&
+            sourceRequest is null && imageWidth > 0 && imageHeight > 0;
+        bool interactive = CanControl;
+        bool text = available && interactive && directlyHovered &&
+            (selectingTitlebarText || TitlebarTargetAt(lastPointer) == TitlebarTarget.Text);
         Point? position = null;
-        bool localCursorDrawn = false;
-        if (available && directlyHovered && CanControl && source == SourceKind.Desktop)
+        if (available && !text && ViewerCursorPolicy.UsesHostCursor(source, directlyHovered, interactive))
         {
-            if (stage.HasTransparentCursor && Position(lastPointer, false) is not null)
-            {
-                position = lastPointer;
-                localCursorDrawn = true;
-            }
+            // Host telemetry can lag a local re-entry. Only monitoring uses the host's position.
+            if (interactive && stage.HasTransparentCursor && IsPicturePoint(lastPointer)) position = lastPointer;
+            else if (!interactive && hostCursorPosition is { } host)
+                position = ViewerCursorGeometry.ToStage(host, stage.ActualWidth, stage.ActualHeight, imageWidth, imageHeight,
+                    EffectivePictureSize, stage.XamlRoot?.RasterizationScale ?? 1, isSeamless);
         }
-        else if (available && hostCursorPosition is { } host)
-            position = ViewerCursorGeometry.ToStage(host, stage.ActualWidth, stage.ActualHeight, imageWidth, imageHeight,
-                EffectivePictureSize, stage.XamlRoot?.RasterizationScale ?? 1, isSeamless);
-        stage.SetRemoteCursorVisible(position is not null && localCursorDrawn,
-            directlyHovered && (selectingTitlebarText || TitlebarTargetAt(lastPointer) == TitlebarTarget.Text));
-        cursorLayer.Visibility = position is null ? Visibility.Collapsed : Visibility.Visible;
-        if (position is not { } point) return;
+        stage.SetRemoteCursorVisible(interactive && position is not null, text);
+        if (position is not { } point)
+        {
+            HideCursorLayer(fade: available && interactive && !directlyHovered);
+            return;
+        }
+        CancelCursorExit();
+        cursorLayer.Visibility = Visibility.Visible;
         UIElement sprite = displayedRemoteCursor is null ? cursorArrow : cursorImage;
         Canvas.SetLeft(sprite, point.X - (displayedRemoteCursor?.HotspotX ?? 1));
         Canvas.SetTop(sprite, point.Y - (displayedRemoteCursor?.HotspotY ?? 1));

@@ -33,12 +33,12 @@ public sealed partial class TestApplication
             var stage = GetPrivateField<RemoteViewport>(viewer, "stage");
             var cursor = GetPrivateField<Canvas>(viewer, "cursorLayer");
             var image = GetPrivateField<Image>(viewer, "cursorImage");
-            InvokePrivate(viewer, "AcceptRemotePointer", new RemotePointer(.5, .5, true, 0));
+            InvokePrivate(viewer, "AcceptRemotePointer", new RemotePointer(.25, .5, true, 0));
             viewer.CreateCallbacks().Cursor!(new RemoteCursor(5, 12, 12, 23, Convert.FromBase64String(
                 "iVBORw0KGgoAAAANSUhEUgAAAAwAAAAXCAYAAAA/ZK6/AAAAX0lEQVR4nO2U2wrAIAxDTf//nzMcumVpH7p3Dwi9JCpCHUMgSc2remjdmysmgEcEFe3GTDWeYBVeqxldWF0pNT1Phg5xDA2iI1KOocPnlXxEq5H9PXG+4Y2dsFem82tc+k9MAP3GK6kAAAAASUVORK5CYII=")));
             InvokePrivate(viewer, "PumpRemoteCursor");
             await UntilAsync(() => image.Source is BitmapImage { PixelWidth: 12 }, "app host cursor shape decoding");
-            AssertCursor(false, true, "host shape outside the picture");
+            AssertCursor(false, false, "host shape outside the picture");
 
             Point Center() => new(stage.ActualWidth / 2, stage.ActualHeight / 2);
             Point RootPoint(Point point) => stage.TransformToVisual(root).TransformPoint(point);
@@ -56,15 +56,29 @@ public sealed partial class TestApplication
                 throw new InvalidOperationException("The native caption counted as direct stream hover.");
 
             SetPrivateField(viewer, "lastPointer", Center());
-            InvokePrivate(viewer, "RememberLocalCursorPosition");
             InvokePrivate(viewer, "UpdateRemoteCursorPositionCore", true);
-            AssertCursor(false, false, "Windows cursor directly over app pixels");
+            AssertCursor(true, true, "host shape directly over app pixels");
+            if (Math.Abs(Canvas.GetLeft(image) + 5 - Center().X) > .01 || Math.Abs(Canvas.GetTop(image) + 12 - Center().Y) > .01)
+                throw new InvalidOperationException("The local pointer did not own the host cursor hotspot.");
+            await RenderAsync(root, 820, 550, Path.Combine(output, "app-cursor.png"));
             InvokePrivate(viewer, "UpdateRemoteCursorPositionCore", false);
-            AssertCursor(false, true, "host cursor after stationary pointer exit");
+            if (stage.UsesTransparentCursor) throw new InvalidOperationException("The native pointer remained hidden during cursor exit.");
+            InvokePrivate(viewer, "UpdateRemoteCursorPositionCore", true);
+            await Task.Delay(160);
+            AssertCursor(true, true, "stationary return cancels the previous fade");
+            if (cursor.Opacity != 1) throw new InvalidOperationException("The returning cursor was still fading.");
+            InvokePrivate(viewer, "UpdateRemoteCursorPositionCore", false);
+            await UntilAsync(() => cursor.Visibility == Visibility.Collapsed, "stationary exit hides the app pointer");
             var control = GetPrivateField<ToggleSwitch>(viewer, "controlHost");
             control.IsOn = false;
             InvokePrivate(viewer, "UpdateRemoteCursorPositionCore", true);
             AssertCursor(false, true, "view-only app hover keeps the host cursor");
+            if (Canvas.GetLeft(image) + 5 >= Center().X)
+                throw new InvalidOperationException("Local hover replaced the monitored host position.");
+            InvokePrivate(viewer, "UpdateRemoteCursorPositionCore", false);
+            AssertCursor(false, true, "view-only monitoring continues outside the picture");
+            InvokePrivate(viewer, "AcceptRemotePointer", new RemotePointer(Inside: false, Seen: 0));
+            AssertCursor(false, false, "view-only host exit");
             control.IsOn = true;
 
             var overlay = new Border { Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
@@ -74,33 +88,31 @@ public sealed partial class TestApplication
             if (viewer.PicturePointAt(RootPoint(Center())) is not null)
                 throw new InvalidOperationException("Local overlay chrome did not exclude direct stream hover.");
             root.Children.Remove(overlay);
-            SetPrivateField(viewer, "pointerInsideStage", true);
+            InvokePrivate(viewer, "UpdateRemoteCursorPositionCore", true);
             InvokePrivate(viewer, "UpdateRemoteCursorPosition");
-            AssertCursor(false, true, "host cursor after focus leaves the hidden viewer");
+            await UntilAsync(() => cursor.Visibility == Visibility.Collapsed, "focus leaves the hidden viewer");
+            AssertCursor(false, false, "host cursor after focus leaves the hidden viewer");
 
             InvokePrivate(viewer, "AcceptRemotePointer", new RemotePointer(Inside: false, Seen: 0));
             AssertCursor(false, false, "explicit host outside report");
             InvokePrivate(viewer, "UpdateRemoteCursorPositionCore", true);
-            InvokePrivate(viewer, "UpdateRemoteCursorPositionCore", false);
-            AssertCursor(false, false, "explicit outside survives stationary hover updates");
+            AssertCursor(true, true, "stationary app return after a host outside report");
             ApplyCatalog(viewer, Catalog(new(SourceKind.Desktop), []));
+            AssertCursor(false, false, "source reset");
             SetSyntheticPicture(viewer);
             SetPrivateField(viewer, "lastPointer", Center());
-            InvokePrivate(viewer, "RememberLocalCursorPosition");
             InvokePrivate(viewer, "UpdateRemoteCursorPositionCore", true);
             AssertCursor(true, true, "host cursor directly over desktop pixels");
             InvokePrivate(viewer, "UpdateRemoteCursorPositionCore", false);
-            AssertCursor(false, true, "Windows cursor restored outside the desktop picture");
+            await UntilAsync(() => cursor.Visibility == Visibility.Collapsed, "desktop cursor fade");
+            AssertCursor(false, false, "Windows cursor restored outside the desktop picture");
             SetPrivateField(viewer, "sentInputCount", 5L);
             InvokePrivate(viewer, "AcceptRemotePointer", new RemotePointer(Inside: false, Seen: 4));
             InvokePrivate(viewer, "UpdateRemoteCursorPositionCore", true);
             AssertCursor(true, true, "stale outside report preserves newer local input");
             InvokePrivate(viewer, "AcceptRemotePointer", new RemotePointer(Inside: false, Seen: 5));
             InvokePrivate(viewer, "UpdateRemoteCursorPositionCore", true);
-            AssertCursor(false, false, "explicit outside overrides the stationary desktop prediction");
-            InvokePrivate(viewer, "RememberLocalCursorPosition");
-            InvokePrivate(viewer, "UpdateRemoteCursorPositionCore", true);
-            AssertCursor(true, true, "real picture movement replaces the outside state");
+            AssertCursor(true, true, "stationary desktop return despite an acknowledged outside report");
             ApplyCatalog(viewer, catalog);
             SetSyntheticPicture(viewer);
             GetPrivateField<RadioButtons>(viewer, "seamlessHeaderStyle").SelectedIndex = 0;
@@ -170,10 +182,43 @@ public sealed partial class TestApplication
             throw new InvalidOperationException("The positively identified window title did not initiate a local drag.");
         Hit("background");
         viewer.PressStreamPointer("left", point, 1, true, 0, () => true);
+        SetPrivateField(viewer, "titlebarPointer", null);
+        if (viewer.MoveStreamPointer(1, dragged, true) != StreamDrag.MoveWindow || Input().Length != 0)
+            throw new InvalidOperationException("Missing metadata redirected a held drag to the host.");
+        Hit("background");
+        viewer.PressStreamPointer("left", point, 1, true, 0, () => true);
         Hit("text");
         if (viewer.MoveStreamPointer(1, dragged, true) != StreamDrag.Remote ||
             !viewer.ReleaseStreamPointer("left", point, 1) || !Input().SequenceEqual(["leftDown", "move", "move", "leftUp"]))
             throw new InvalidOperationException("A changed Mac control or a coalesced final move lost the selection endpoint.");
-        Console.WriteLine("PASS frameless Mac text selection, dropdown input, stock-host fallback and title clicks.");
+        StockTitlebar();
+        Console.WriteLine("PASS frameless Mac title drags, empty search field, text, dropdowns, delayed reports and clicks.");
+
+        void StockTitlebar()
+        {
+            const int width = 1280, height = 720;
+            var pixels = System.Buffers.ArrayPool<byte>.Shared.Rent(width * height * 4);
+            using var frame = new ViewerVideoFrame(pixels, bgra: new(width, height, TopDown: true));
+            pixels.AsSpan().Fill(42);
+            SetPrivateField(viewer, "titlebarPointer", null);
+            InvokePrivate(viewer, "ObserveTitlebar", frame, width, height);
+            if (!viewer.PressStreamPointer("left", point, 1, true, 0, () => true) || Input().Length != 0 ||
+                viewer.MoveStreamPointer(1, dragged, true) != StreamDrag.MoveWindow || Input().Length != 0)
+                throw new InvalidOperationException("Dragging blank stock Mac title space sent a remote press.");
+            viewer.PressStreamPointer("left", point, 1, true, 0, () => true);
+            if (viewer.MoveStreamPointer(1, new(point.X + 1, point.Y), true) != StreamDrag.Pending ||
+                !viewer.ReleaseStreamPointer("left", point, 1) || !Input().SequenceEqual(["leftDown", "leftUp"]))
+                throw new InvalidOperationException("A click or small hand movement in the title bar must remain a Mac click.");
+            var band = GetPrivateField<ViewerWindow.TitlebarBand>(viewer, "titlebarBand");
+            if (band.ClearAt(new(.05, .055)) || band.ClearAt(new(.5, .3)))
+                throw new InvalidOperationException("A traffic light or app content could move the Windows viewer.");
+            for (int y = 12; y < 70; y++) pixels.AsSpan((y * width + 430) * 4, 420 * 4).Fill(57);
+            band.Update(frame, width, height);
+            if (!viewer.PressStreamPointer("left", point, 1, true, 0, () => true) ||
+                viewer.MoveStreamPointer(1, dragged, true) != StreamDrag.Remote ||
+                !viewer.ReleaseStreamPointer("left", dragged, 1) || !Input().SequenceEqual(["leftDown", "move", "leftUp"]))
+                throw new InvalidOperationException("A blank search field must still accept a remote selection.");
+            if (!band.ClearAt(new(.75, .055))) throw new InvalidOperationException("A field blocked the whole title bar.");
+        }
     }
 }

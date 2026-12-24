@@ -40,6 +40,10 @@ internal sealed partial class ViewerClient(HostIdentity identity, string pinsPat
 
     internal bool IsPaired(string address, int port) => pins.ContainsKey(Key(address, port));
 
+    internal string? PairedDevice(string address, int port) =>
+        pins.TryGetValue(Key(address, port), out var host) ? host.FingerprintKey : null;
+    internal string[] PairedDevices => pins.Values.Select(host => host.FingerprintKey).Distinct().ToArray();
+
     internal bool ClipboardEnabled(string address, int port) => pins.TryGetValue(Key(address, port), out var host) && host.ClipboardEnabled;
 
     internal bool ClipboardImagesEnabled(string address, int port) => pins.TryGetValue(Key(address, port), out var host) && host.ClipboardImages;

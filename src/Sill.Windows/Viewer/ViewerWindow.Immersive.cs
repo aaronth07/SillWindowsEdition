@@ -20,6 +20,13 @@ internal sealed partial class ViewerWindow
         Margin = new Thickness(2, 1, 2, 0), Visibility = Visibility.Collapsed
     };
     private static readonly string[] SeamlessHeaderLabels = ["Floating controls", "Match the streamed app", "Glass title strip", "Acrylic title strip"];
+    private static readonly string[] SeamlessHeaderHelp = [
+        "Reveal window controls over the app when you point to the top corner.",
+        "Use the color at the top of the shared app for the title strip.",
+        "Blur the app’s top edge behind the window controls.",
+        "Use the Windows acrylic effect behind the window controls."
+    ];
+    private const string StreamingIconHelp = "Keep the Sill icon visible as a shortcut to the seamless window controls.";
     private readonly RadioButtons seamlessHeaderStyle = SettingsControls.Choices("Window controls", SeamlessHeaderLabels);
     private readonly ToggleSwitch showStreamingIcon = new() { Header = "Show Sill icon" };
     private bool HasSeamlessTitleStrip => seamlessHeaderStyle.SelectedIndex is >= 1 and <= 3;
@@ -36,6 +43,7 @@ internal sealed partial class ViewerWindow
     private readonly Grid seamlessBlurHost = new();
     private readonly Border seamlessCommandSurface = new() { Opacity = 0, IsHitTestVisible = false };
     private readonly Border seamlessMenuSurface = new() { Opacity = 0 };
+    private readonly Border seamlessMenuClip = new();
     private FrameworkElement? seamlessArtwork;
     private readonly StackPanel seamlessWindowCommands = new() { Orientation = Orientation.Horizontal, Spacing = 2,
         IsHitTestVisible = false };
@@ -44,7 +52,7 @@ internal sealed partial class ViewerWindow
     private readonly DispatcherTimer seamlessChromeTimer = new() { Interval = TimeSpan.FromMilliseconds(380) };
     private bool seamlessChromeHovered, seamlessCommandsVisible, seamlessFlyoutOpen, seamlessBlurChecked;
     private bool? floatingRevealInside;
-    private Point? seamlessDragStart;
+    private (uint Id, Point Position)? seamlessDragStart;
     private bool seamlessIconDragged;
 
     private void ConfigureSeamlessChrome()
@@ -92,13 +100,16 @@ internal sealed partial class ViewerWindow
         ConfigureCaptionButtonFeedback(seamlessMenuButton);
         AutomationProperties.SetName(seamlessMenuButton, "Streaming controls");
         AutomationProperties.SetHelpText(seamlessMenuButton, "Click for viewer controls. Drag this icon to move the Windows viewer. Hover or tap to show window commands. Control+F6 restores the viewer.");
-        ToolTipService.SetToolTip(seamlessMenuButton, "Streaming controls\nCtrl+F6 returns to the viewer.");
         var surfaceStyle = (Style)Application.Current.Resources["SeamlessControlSurfaceStyle"];
         seamlessMenuSurface.Style = seamlessCommandSurface.Style = surfaceStyle;
         seamlessMenuSurface.Child = seamlessMenuButton;
         seamlessCommandSurface.Child = seamlessWindowCommands;
-        seamlessChrome.Children.Add(seamlessMenuSurface);
-        seamlessChrome.Children.Add(seamlessCommandSurface);
+        // WinUI reserves the element visual for OpacityTransition. Clip its parent instead.
+        seamlessMenuClip.Child = seamlessMenuSurface;
+        var commandClip = new Border { Child = seamlessCommandSurface };
+        Grid.SetColumn(commandClip, 2);
+        seamlessChrome.Children.Add(AppAppearance.RoundSurface(seamlessMenuClip, 9));
+        seamlessChrome.Children.Add(AppAppearance.RoundSurface(commandClip, 9));
         AddSeamlessWindowCommand(new Button(), "\uE921", "Minimize viewer", MinimizeSeamlessViewer);
         AddSeamlessWindowCommand(seamlessMaximize, "\uE922", "Maximize viewer", ToggleSeamlessMaximize);
         AddSeamlessWindowCommand(new Button(), "\uE8BB", "Close viewer", Close);
@@ -113,6 +124,13 @@ internal sealed partial class ViewerWindow
         };
         foreach (var area in new[] { leftRevealArea, rightRevealArea })
             area.Tapped += (_, args) => { RevealSeamlessCommands(); args.Handled = true; };
+        interfaceRoot.PointerExited += (_, args) =>
+        {
+            // A return directly through the top left corner is a new hover,
+            // even when the last move inside the window was over that corner.
+            if (args.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Mouse)
+                floatingRevealInside = false;
+        };
         // The floating reveal area observes stage hover without intercepting clicks or touch.
         stage.PointerMoved += (_, args) =>
         {
@@ -130,8 +148,10 @@ internal sealed partial class ViewerWindow
         seamlessChrome.LostFocus += (_, _) => seamlessChromeTimer.Start();
         // Opening the flyout explicitly prevents a window drag from opening it on release.
         seamlessMenuButton.Flyout = null;
+        seamlessMenuButton.KeyDown += (_, _) => seamlessIconDragged = false;
         seamlessMenuButton.Click += (_, _) =>
         {
+            seamlessDragStart = null;
             RevealSeamlessCommands();
             if (!seamlessIconDragged) viewerToolsFlyout?.ShowAt(seamlessMenuButton);
             seamlessIconDragged = false;
@@ -146,7 +166,13 @@ internal sealed partial class ViewerWindow
         seamlessChromeTimer.Tick += (_, _) =>
         {
             seamlessChromeTimer.Stop();
-            if (seamlessChromeHovered || seamlessFlyoutOpen || SeamlessChromeHasFocus(FocusState.Keyboard)) return;
+            if (seamlessFlyoutOpen || SeamlessChromeHasFocus(FocusState.Keyboard)) return;
+            // Revealing a button under a stationary pointer does not always
+            // deliver another PointerEntered. Keep the gap between groups open too.
+            if (PointerOverFloatingControls()) { seamlessChromeTimer.Start(); return; }
+            if (seamlessChromeHovered && HasSeamlessTitleStrip) return;
+            seamlessChromeHovered = false;
+            floatingRevealInside = false;
             if (isSeamless && SeamlessChromeHasFocus(FocusState.Pointer))
                 stage.Focus(FocusState.Programmatic);
             SetSeamlessCommandsVisible(false);
@@ -162,7 +188,18 @@ internal sealed partial class ViewerWindow
     }
 
     internal bool CanRevealSeamlessOnHover(bool mouseButtonPressed) =>
-        HasSeamlessTitleStrip || (!mouseButtonPressed && heldButtons.Count == 0);
+        HasSeamlessTitleStrip || (!mouseButtonPressed && heldButtons.Count == 0 && titlebarPress is null);
+
+    private bool PointerOverFloatingControls()
+    {
+        if (windowClosed || !isSeamless || HasSeamlessTitleStrip || !seamlessCommandsVisible ||
+            !GetCursorPos(out var point)) return false;
+        nint hit = WindowFromPoint(point);
+        if ((hit != WindowHandle && !IsChild(WindowHandle, hit)) || !ScreenToClient(WindowHandle, ref point)) return false;
+        var scale = interfaceRoot.XamlRoot?.RasterizationScale ?? 1;
+        var position = interfaceRoot.TransformToVisual(seamlessChrome).TransformPoint(new Point(point.X / scale, point.Y / scale));
+        return position.X >= 0 && position.Y >= 0 && position.X < seamlessChrome.ActualWidth && position.Y < seamlessChrome.ActualHeight;
+    }
 
     internal bool EnteredFloatingReveal(bool inside, bool mouseButtonPressed)
     {
@@ -194,9 +231,10 @@ internal sealed partial class ViewerWindow
     private void ConfigureSeamlessBackdrop()
     {
         var shade = new RadialGradientBrush { Center = new Point(.5, .46), GradientOrigin = new Point(.5, .46) };
-        shade.GradientStops.Add(new() { Color = global::Windows.UI.Color.FromArgb(56, 0, 0, 0), Offset = 0 });
-        shade.GradientStops.Add(new() { Color = global::Windows.UI.Color.FromArgb(36, 0, 0, 0), Offset = .43 });
-        shade.GradientStops.Add(new() { Color = Microsoft.UI.Colors.Transparent, Offset = 1 });
+        shade.GradientStops.Add(new() { Color = global::Windows.UI.Color.FromArgb(48, 0, 0, 0), Offset = 0 });
+        shade.GradientStops.Add(new() { Color = global::Windows.UI.Color.FromArgb(34, 0, 0, 0), Offset = .48 });
+        // Transparent white gives a bright ring on a dark title bar.
+        shade.GradientStops.Add(new() { Color = global::Windows.UI.Color.FromArgb(0, 0, 0, 0), Offset = 1 });
         seamlessBackdrop.Children.Add(new Border { Background = shade });
         seamlessBackdrop.Children.Insert(0, seamlessBlurHost);
     }
@@ -209,7 +247,7 @@ internal sealed partial class ViewerWindow
         {
             using var blur = new GaussianBlurEffect
             {
-                BlurAmount = 10, BorderMode = EffectBorderMode.Hard,
+                BlurAmount = 12, BorderMode = EffectBorderMode.Hard,
                 Source = new CompositionEffectSourceParameter("Backdrop")
             };
             var effect = compositor.CreateEffectFactory(blur).CreateBrush();
@@ -217,7 +255,8 @@ internal sealed partial class ViewerWindow
             var feather = compositor.CreateRadialGradientBrush();
             feather.EllipseCenter = new(.5f, .46f);
             feather.ColorStops.Add(compositor.CreateColorGradientStop(0, Microsoft.UI.Colors.White));
-            feather.ColorStops.Add(compositor.CreateColorGradientStop(.36f, global::Windows.UI.Color.FromArgb(205, 255, 255, 255)));
+            feather.ColorStops.Add(compositor.CreateColorGradientStop(.57f, Microsoft.UI.Colors.White));
+            feather.ColorStops.Add(compositor.CreateColorGradientStop(.80f, global::Windows.UI.Color.FromArgb(105, 255, 255, 255)));
             feather.ColorStops.Add(compositor.CreateColorGradientStop(1, Microsoft.UI.Colors.Transparent));
             var mask = compositor.CreateMaskBrush();
             mask.Source = effect;
@@ -241,14 +280,16 @@ internal sealed partial class ViewerWindow
         {
             seamlessIconDragged = false;
             var point = args.GetCurrentPoint(interfaceRoot);
-            seamlessDragStart = args.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Mouse && point.Properties.IsLeftButtonPressed ? point.Position : null;
+            seamlessDragStart = args.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Mouse &&
+                point.Properties.IsLeftButtonPressed && !seamlessFlyoutOpen ? (args.Pointer.PointerId, point.Position) : null;
         }), true);
         handle.AddHandler(UIElement.PointerMovedEvent, new PointerEventHandler((_, args) =>
         {
-            if (seamlessDragStart is not { } start || !isSeamless) return;
+            if (seamlessDragStart is not { } start || start.Id != args.Pointer.PointerId || !isSeamless) return;
             var point = args.GetCurrentPoint(interfaceRoot);
-            if (!point.Properties.IsLeftButtonPressed) { seamlessDragStart = null; return; }
-            if (Math.Abs(point.Position.X - start.X) < 4 && Math.Abs(point.Position.Y - start.Y) < 4) return;
+            if (!point.Properties.IsLeftButtonPressed || seamlessFlyoutOpen || !ViewerChromeNative.PrimaryButtonDown)
+            { seamlessDragStart = null; return; }
+            if (Math.Abs(point.Position.X - start.Position.X) < 4 && Math.Abs(point.Position.Y - start.Position.Y) < 4) return;
             seamlessDragStart = null;
             seamlessIconDragged = true;
             ReleaseInput();
@@ -256,8 +297,15 @@ internal sealed partial class ViewerWindow
             ViewerChromeNative.MoveWindowFromPointer(WinRT.Interop.WindowNative.GetWindowHandle(this));
             args.Handled = true;
         }), true);
-        handle.PointerReleased += (_, _) => seamlessDragStart = null;
-        handle.PointerCanceled += (_, _) => seamlessDragStart = null;
+        var cancel = new PointerEventHandler((_, args) =>
+        {
+            if (seamlessDragStart?.Id == args.Pointer.PointerId) seamlessDragStart = null;
+        });
+        // Button handles PointerReleased internally. Observe already handled
+        // events as well, so a click can never arm a later pointer move.
+        handle.AddHandler(UIElement.PointerReleasedEvent, cancel, true);
+        handle.AddHandler(UIElement.PointerCanceledEvent, cancel, true);
+        handle.AddHandler(UIElement.PointerCaptureLostEvent, cancel, true);
     }
 
     private readonly FontIcon seamlessMore = new() { Glyph = "\uE712", FontSize = 14 };
@@ -271,16 +319,15 @@ internal sealed partial class ViewerWindow
         bool maximized = AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Maximized };
         seamlessTitleStrip.CornerRadius = maximized ? new CornerRadius(0) : new CornerRadius(8, 8, 0, 0);
         seamlessChrome.HorizontalAlignment = strip ? HorizontalAlignment.Stretch : HorizontalAlignment.Left;
-        seamlessChrome.Margin = strip ? new Thickness(8, 1, 8, 0) : new Thickness(7, 5, 0, 0);
+        seamlessChrome.Margin = strip ? new Thickness(8, 1, 8, 0) : new Thickness(8, 6, 0, 0);
         leftRevealArea.Height = rightRevealArea.Height = strip ? 26 : 27;
         Grid.SetRow(seamlessChrome, strip ? 1 : 5);
         Grid.SetRowSpan(seamlessChrome, strip ? 5 : 1);
         // The reveal target should always open the menu, even when the icon is hidden.
-        Grid.SetColumn(seamlessMenuSurface, 0);
-        Grid.SetColumn(seamlessCommandSurface, 2);
-        seamlessMenuSurface.Margin = strip ? new Thickness(0) : new Thickness(0, 0, 6, 0);
-        seamlessMenuSurface.CornerRadius = seamlessCommandSurface.CornerRadius = new CornerRadius(strip ? 6 : 9);
-        seamlessMenuSurface.BorderThickness = seamlessCommandSurface.BorderThickness = new Thickness(strip ? 0 : 1);
+        seamlessMenuClip.Margin = strip ? new Thickness(0) : new Thickness(0, 0, 8, 0);
+        seamlessMenuSurface.CornerRadius = seamlessCommandSurface.CornerRadius =
+            new CornerRadius(accessibilitySettings.HighContrast ? 9 : 0);
+        seamlessMenuSurface.BorderThickness = seamlessCommandSurface.BorderThickness = new Thickness(!strip && accessibilitySettings.HighContrast ? 1 : 0);
         seamlessMenuButton.Height = strip ? 24 : 25;
         seamlessMenuButton.MinWidth = 30;
         seamlessMore.FontSize = strip ? 14 : 15;
@@ -348,6 +395,29 @@ internal sealed partial class ViewerWindow
         foreach (var button in seamlessWindowCommands.Children.OfType<Button>().Append(seamlessMenuButton))
             if (button.Content is FontIcon icon) icon.ClearValue(IconElement.ForegroundProperty);
         seamlessMore.ClearValue(IconElement.ForegroundProperty);
+        if (!strip && !accessibilitySettings.HighContrast)
+        {
+            seamlessMore.Foreground = floatingInk;
+            foreach (var button in seamlessWindowCommands.Children.OfType<Button>())
+                if (button.Content is FontIcon icon) icon.Foreground = floatingInk;
+            UpdateFloatingTint();
+        }
+    }
+
+    // A single feathered blur covers both groups. A second acrylic material
+    // inside each button changes with focus and with the video presenter.
+    private readonly SolidColorBrush floatingInk = new(Microsoft.UI.Colors.White);
+    private readonly SolidColorBrush floatingTint = new();
+    private void UpdateFloatingTint()
+    {
+        if (!isSeamless || HasSeamlessTitleStrip || accessibilitySettings.HighContrast) return;
+        var top = seamlessCaptionColor;
+        bool dark = top is { } c && (c.R * 3 + c.G * 6 + c.B) < 1100;
+        var tint = dark ? global::Windows.UI.Color.FromArgb(192, 67, 69, 76) :
+            global::Windows.UI.Color.FromArgb(174, 53, 55, 62);
+        if (tint != floatingTint.Color) floatingTint.Color = tint;
+        if (!ReferenceEquals(seamlessMenuSurface.Background, floatingTint))
+            seamlessMenuSurface.Background = seamlessCommandSurface.Background = floatingTint;
     }
 
     private void AddSeamlessWindowCommand(Button button, string glyph, string label, Action action)

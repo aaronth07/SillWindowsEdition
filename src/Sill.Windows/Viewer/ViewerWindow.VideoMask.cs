@@ -54,7 +54,12 @@ internal static class ViewerCornerMaskGeometry
 
 internal sealed partial class ViewerWindow
 {
-    private RectangleClip? pictureCornerClip, seamlessCornerClip, hdrCornerClip, scaledPictureCornerClip;
+    // Keep the mask on a stable parent. Images and swap chains can change layout
+    // or replace each other without changing the frame dimensions.
+    private readonly Grid pictureLayer = new() { IsHitTestVisible = false };
+    private RectangleClip? pictureCornerClip;
+    private CompositionBorderMode? previousPictureBorderMode;
+    private readonly Border pictureEdge = new() { IsHitTestVisible = false, Visibility = Visibility.Collapsed };
     private readonly Canvas cornerFill = new() { IsHitTestVisible = false, Visibility = Visibility.Collapsed };
     private readonly Border[] cornerPatches = [new(), new(), new(), new()];
     private readonly Microsoft.UI.Xaml.Media.SolidColorBrush[] cornerColors = [new(), new(), new(), new()];
@@ -86,40 +91,76 @@ internal sealed partial class ViewerWindow
             cornerPatches[i].Child = topCornerSheens[i];
         }
         video.Children.Insert(0, cornerFill);
+        // Draw inside the picture, independently of the stream, hit testing and
+        // window activation. The canvas does not participate in picture sizing.
+        video.Children.Add(new Canvas { IsHitTestVisible = false, Children = { pictureEdge } });
+        video.ActualThemeChanged += (_, _) => UpdateWindowCornerMasks();
         video.Loaded += (_, _) => UpdateWindowCornerMasks();
-        video.SizeChanged += (_, _) => UpdateWindowCornerMasks();
-        // A source resize can rearrange its surface without changing the outer video area.
-        foreach (FrameworkElement surface in new FrameworkElement[] { picture, seamlessPicture, hdrPanel, scaledPicturePanel })
-            surface.SizeChanged += (_, _) => UpdateWindowCornerMasks();
+        pictureLayer.SizeChanged += (_, _) => UpdateWindowCornerMasks();
+        foreach (var panel in new[] { hdrPanel, scaledPicturePanel })
+        {
+            panel.SizeChanged += (_, _) => UpdateWindowCornerMasks();
+            panel.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) => UpdateWindowCornerMasks());
+        }
     }
 
     private void UpdateWindowCornerMasks()
     {
         if (windowClosed) return;
-        bool enabled = ViewerCornerMaskGeometry.ShouldMaskSource(
-            (sources.SelectedItem as SourceRow)?.Source.Kind ?? SourceKind.None, imageWidth, imageHeight);
+        // The selector can temporarily be empty or keep its old selection while open.
+        var active = currentCatalog is { } catalog ? SourceChoice.Parse(catalog.Active) : null;
+        var source = active?.Kind ?? (sources.SelectedItem as SourceRow)?.Source.Kind ?? SourceKind.None;
         double scale = stage.XamlRoot?.RasterizationScale ?? 1;
-        ViewerRoundedClip? PictureClip(FrameworkElement element)
-        {
-            if (!enabled || element.XamlRoot is null) return null;
-            double width = ElementSize(element.ActualWidth, element.Width, stage.ActualWidth);
-            double height = ElementSize(element.ActualHeight, element.Height, stage.ActualHeight);
-            return ViewerCornerMaskGeometry.ForPicture(width, height, imageWidth, imageHeight, EffectivePictureSize, scale, isSeamless);
-        }
-
-        var bounds = enabled ? ViewerCornerMaskGeometry.ForPicture(stage.ActualWidth, stage.ActualHeight,
-            imageWidth, imageHeight, EffectivePictureSize, scale, isSeamless) : null;
-        PositionCornerFill(bounds);
-        ApplyCornerClip(picture, ref pictureCornerClip, PictureClip(picture));
-        ApplyCornerClip(seamlessPicture, ref seamlessCornerClip, PictureClip(seamlessPicture));
-        ApplyCornerClip(hdrPanel, ref hdrCornerClip, PictureClip(hdrPanel));
-        ApplyCornerClip(scaledPicturePanel, ref scaledPictureCornerClip, PictureClip(scaledPicturePanel));
+        var bounds = ViewerCornerMaskGeometry.ShouldMaskSource(source, imageWidth, imageHeight)
+            ? PictureBounds(scale) : null;
+        PositionCornerFill(bounds, source);
+        PositionPictureEdge(bounds, scale);
+        ApplyCornerClip(bounds);
     }
 
-    private void PositionCornerFill(ViewerRoundedClip? geometry)
+    private ViewerRoundedClip? PictureBounds(double scale)
     {
-        bool fill = ViewerCornerMaskGeometry.ShouldFillCorners(isSeamless,
-            (sources.SelectedItem as SourceRow)?.Source.Kind ?? SourceKind.None, imageWidth, imageHeight);
+        double width = pictureLayer.ActualWidth, height = pictureLayer.ActualHeight;
+        if (width <= 0 || height <= 0) return null;
+        // Both swap chains are centered. Their output size can change independently
+        // of the viewport. Use the topmost visible panel during a renderer switch.
+        var panel = scaledPicturePanel.Visibility == Visibility.Visible ? scaledPicturePanel : hdrPanel;
+        if (panel.Visibility != Visibility.Visible || panel.ActualWidth <= 0 || panel.ActualHeight <= 0)
+            return ViewerCornerMaskGeometry.ForPicture(width, height, imageWidth, imageHeight, EffectivePictureSize, scale, isSeamless);
+
+        var local = ViewerCornerMaskGeometry.ForPicture(panel.ActualWidth, panel.ActualHeight,
+            imageWidth, imageHeight, EffectivePictureSize, scale, isSeamless);
+        if (local is not { } bounds) return null;
+        double x = (width - panel.ActualWidth) / 2, y = (height - panel.ActualHeight) / 2;
+        return bounds with { Left = bounds.Left + x, Right = bounds.Right + x,
+            Top = bounds.Top + y, Bottom = bounds.Bottom + y };
+    }
+
+    private void PositionPictureEdge(ViewerRoundedClip? geometry, double scale)
+    {
+        if (isSeamless || isFullScreen || locked || geometry is not { } bounds)
+        {
+            pictureEdge.Visibility = Visibility.Collapsed;
+            return;
+        }
+        var color = AppAppearance.HighContrast ? new global::Windows.UI.ViewManagement.UISettings().GetColorValue(
+            global::Windows.UI.ViewManagement.UIColorType.Foreground) : stage.ActualTheme == ElementTheme.Light
+            ? global::Windows.UI.Color.FromArgb(42, 0, 0, 0) : global::Windows.UI.Color.FromArgb(46, 255, 255, 255);
+        if (pictureEdge.BorderBrush is not SolidColorBrush brush || brush.Color != color)
+            pictureEdge.BorderBrush = new SolidColorBrush(color);
+        pictureEdge.BorderThickness = new Thickness(1 / Math.Max(1, scale));
+        pictureEdge.CornerRadius = new CornerRadius(bounds.TopLeftRadius, bounds.TopRightRadius,
+            bounds.BottomRightRadius, bounds.BottomLeftRadius);
+        pictureEdge.Width = bounds.Right - bounds.Left;
+        pictureEdge.Height = bounds.Bottom - bounds.Top;
+        Canvas.SetLeft(pictureEdge, bounds.Left);
+        Canvas.SetTop(pictureEdge, bounds.Top);
+        pictureEdge.Visibility = Visibility.Visible;
+    }
+
+    private void PositionCornerFill(ViewerRoundedClip? geometry, SourceKind source)
+    {
+        bool fill = ViewerCornerMaskGeometry.ShouldFillCorners(isSeamless, source, imageWidth, imageHeight);
         cornerFill.Visibility = fill && geometry is not null ? Visibility.Visible : Visibility.Collapsed;
         if (geometry is not { } bounds) return;
         Place(cornerPatches[0], bounds.Left, bounds.Top, bounds.TopLeftRadius);
@@ -136,20 +177,24 @@ internal sealed partial class ViewerWindow
         }
     }
 
-    private static double ElementSize(double actual, double requested, double fallback)
-        => double.IsFinite(actual) && actual > 0 ? actual : double.IsFinite(requested) && requested > 0 ? requested : fallback;
-
-    private static void ApplyCornerClip(UIElement element, ref RectangleClip? clip, ViewerRoundedClip? geometry)
+    private void ApplyCornerClip(ViewerRoundedClip? geometry)
     {
-        if (element.XamlRoot is null) return;
-        var visual = ElementCompositionPreview.GetElementVisual(element);
+        if (pictureLayer.XamlRoot is null) return;
+        var visual = ElementCompositionPreview.GetElementVisual(pictureLayer);
         if (geometry is not { } bounds)
         {
-            if (clip is not null) visual.Clip = null;
+            if (previousPictureBorderMode is { } previous)
+            {
+                visual.Clip = null;
+                visual.BorderMode = previous;
+                previousPictureBorderMode = null;
+            }
             return;
         }
 
-        clip ??= visual.Compositor.CreateRectangleClip();
+        previousPictureBorderMode ??= visual.BorderMode;
+        visual.BorderMode = CompositionBorderMode.Soft;
+        var clip = pictureCornerClip ??= visual.Compositor.CreateRectangleClip();
         clip.Left = (float)bounds.Left;
         clip.Top = (float)bounds.Top;
         clip.Right = (float)bounds.Right;
@@ -165,17 +210,8 @@ internal sealed partial class ViewerWindow
 
     private void DisposeWindowCornerMasks()
     {
-        Release(picture, ref pictureCornerClip);
-        Release(seamlessPicture, ref seamlessCornerClip);
-        Release(hdrPanel, ref hdrCornerClip);
-        Release(scaledPicturePanel, ref scaledPictureCornerClip);
-
-        static void Release(UIElement element, ref RectangleClip? clip)
-        {
-            if (clip is null) return;
-            if (element.XamlRoot is not null) ElementCompositionPreview.GetElementVisual(element).Clip = null;
-            clip.Dispose();
-            clip = null;
-        }
+        ApplyCornerClip(null);
+        pictureCornerClip?.Dispose();
+        pictureCornerClip = null;
     }
 }

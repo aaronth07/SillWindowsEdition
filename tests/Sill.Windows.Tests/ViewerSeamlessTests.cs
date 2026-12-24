@@ -66,12 +66,14 @@ internal static class ViewerSeamlessTests
         Check(ViewerCursorPolicy.ShouldAcceptHostPosition(0, 4, 4),
             "acknowledged host positions remain cached while the local pointer controls the stream");
         Check(ViewerCursorPolicy.UsesHostCursor(SourceKind.Desktop, true) &&
-            ViewerCursorPolicy.UsesHostCursor(SourceKind.Desktop, false) &&
-            !ViewerCursorPolicy.UsesHostCursor(SourceKind.Window, true) &&
-            ViewerCursorPolicy.UsesHostCursor(SourceKind.Window, false) &&
+            !ViewerCursorPolicy.UsesHostCursor(SourceKind.Desktop, false) &&
+            ViewerCursorPolicy.UsesHostCursor(SourceKind.Window, true) &&
+            !ViewerCursorPolicy.UsesHostCursor(SourceKind.Window, false) &&
             ViewerCursorPolicy.UsesHostCursor(SourceKind.Window, true, false) &&
+            ViewerCursorPolicy.UsesHostCursor(SourceKind.Window, false, false) &&
+            ViewerCursorPolicy.UsesHostCursor(SourceKind.Desktop, false, false) &&
             !ViewerCursorPolicy.UsesHostCursor(SourceKind.None, false),
-            "app streams use the Windows cursor only during direct picture hover and restore the host cursor outside");
+            "interactive streams show the host cursor only over the picture and monitoring retains the host pointer");
         Check(!ViewerCursorPolicy.ShouldAcceptHostPosition(1, 4, 4) &&
             !ViewerCursorPolicy.ShouldAcceptHostPosition(0, 3, 4),
             "host pointer telemetry stays suppressed during a held drag and until it acknowledges current input");

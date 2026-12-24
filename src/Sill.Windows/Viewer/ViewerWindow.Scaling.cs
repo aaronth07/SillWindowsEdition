@@ -9,7 +9,15 @@ namespace Sill.Windows.Viewer;
 internal sealed partial class ViewerWindow
 {
     private readonly ComboBox scalingFilter = SettingsControls.DropDown("Scaling filter", ["Automatic", "Nearest neighbor",
-        "Linear", "Cubic", "Multisample linear", "Anisotropic", "High-quality cubic"]);
+        "Linear", "Cubic", "Multisample linear", "Anisotropic", "High-quality cubic"],
+        "Choose how this PC resizes the picture. The filter affects the viewer, not the stream sent by the host.",
+        ["Let the renderer scale the picture. Direct2D uses linear filtering by default.",
+         "Keep pixel edges sharp when enlarging. Diagonal lines can look jagged.",
+         "Blend nearby pixels for fast, smooth resizing. Small text may look softer.",
+         "Sample more nearby pixels for smoother edges. Uses more GPU time than Linear.",
+         "Combine several linear samples to reduce jagged edges as the picture shrinks.",
+         "Adjust sampling to the shape of each pixel when the two axes scale differently.",
+         "Reduce fine detail in stages before shrinking the picture. Useful for dense text on a smaller screen."]);
     private readonly TextBlock scalingStatus = new() { FontSize = 13, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
     private readonly SwapChainPanel scaledPicturePanel = new() { IsHitTestVisible = false, Visibility = Visibility.Collapsed,
         HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };

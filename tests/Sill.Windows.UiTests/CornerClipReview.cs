@@ -31,12 +31,19 @@ public sealed partial class TestApplication
             clip.Right = clip.Bottom = 64;
             clip.TopLeftRadius = clip.TopRightRadius = clip.BottomRightRadius = clip.BottomLeftRadius
                 = new Vector2((float)ViewerCornerMaskGeometry.CornerRadius);
+            visual.BorderMode = Microsoft.UI.Composition.CompositionBorderMode.Soft;
             visual.Clip = clip;
 
             pixels = await RenderPixelsAsync(probe, 64, 64);
             Pixel center = At(pixels, 64, 32, 32);
             Pixel roundedCorner = At(pixels, 64, 5, 5);
             Pixel flatTop = At(pixels, 64, 32, 2);
+            int partial = 0;
+            for (int y = 0; y < 24; y++)
+                for (int x = 0; x < 24; x++)
+                    if (At(pixels, 64, x, y).Alpha is > 4 and < 251) partial++;
+            Console.WriteLine($"Rounded clip coverage includes {partial} partially covered pixels at the top-left corner.");
+            if (partial < 16) throw new InvalidDataException("The rounded edge lost antialiasing.");
             if (center.Alpha < 200 || center.Green < 200)
                 throw new InvalidDataException("Right and Bottom at the visual width and height did not preserve the synthetic image center.");
             if (roundedCorner.Alpha > 40 || roundedCorner.Green > 40 || flatTop.Alpha < 200 || flatTop.Green < 200)

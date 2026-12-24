@@ -34,9 +34,17 @@ internal sealed partial class ViewerWindow
         {
             if (seamlessFlyoutOpen) RefreshSeamlessSourcePicker();
         };
-        actions.Children.Add(seamlessSource);
+        var sourceRow = new Grid { ColumnSpacing = 4 };
+        sourceRow.ColumnDefinitions.Add(new());
+        sourceRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        SetToolbarIcon(seamlessSourceCommands, "\uE712", "Window actions");
+        seamlessSourceCommands.Flyout = BuildSourceActionsFlyout();
+        sourceRow.Children.Add(seamlessSource);
+        Grid.SetColumn(seamlessSourceCommands, 1);
+        sourceRow.Children.Add(seamlessSourceCommands);
+        actions.Children.Add(sourceRow);
 
-        var controls = SettingsControls.DropDown("Window controls", ["Floating", "Match app", "Glass", "Acrylic"]);
+        var controls = SettingsControls.DropDown("Window controls", ["Floating", "Match app", "Glass", "Acrylic"], optionHelp: SeamlessHeaderHelp);
         controls.SelectionChangedTrigger = ComboBoxSelectionChangedTrigger.Committed;
         controls.SelectedIndex = seamlessHeaderStyle.SelectedIndex;
         controls.SelectionChanged += (_, _) =>
@@ -49,7 +57,7 @@ internal sealed partial class ViewerWindow
         var icon = new ToggleSwitch { Header = showStreamingIcon.Header, IsOn = showStreamingIcon.IsOn };
         icon.Toggled += (_, _) => showStreamingIcon.IsOn = icon.IsOn;
         showStreamingIcon.Toggled += (_, _) => icon.IsOn = showStreamingIcon.IsOn;
-        actions.Children.Add(SettingsControls.SwitchRow(icon));
+        actions.Children.Add(SettingsControls.SwitchRow(icon, StreamingIconHelp));
         actions.Children.Add(BuildSeamlessShortcuts());
         return actions;
     }
@@ -64,6 +72,13 @@ internal sealed partial class ViewerWindow
             var windows = isSeamless && !locked
                 ? sourceRows.Where(row => row.Source.Kind == SourceKind.Window && availableIds.Contains(row.Source.Id)).ToArray() : [];
             seamlessSource.Visibility = windows.Length > 1 ? Visibility.Visible : Visibility.Collapsed;
+            bool single = windows.Length <= 1;
+            Grid.SetColumn(seamlessSourceCommands, single ? 0 : 1);
+            Grid.SetColumnSpan(seamlessSourceCommands, single ? 2 : 1);
+            seamlessSourceCommands.Width = single ? double.NaN : 38;
+            seamlessSourceCommands.HorizontalAlignment = HorizontalAlignment.Stretch;
+            if (single != (seamlessSourceCommands.Content is string))
+                seamlessSourceCommands.Content = single ? "Window actions" : new FontIcon { Glyph = "\uE712", FontSize = 16 };
             if (windows.Length <= 1)
             {
                 seamlessSource.ItemsSource = null;
@@ -132,7 +147,7 @@ internal sealed partial class ViewerWindow
     private Grid BuildSeamlessShortcuts()
     {
         var row = new Grid { ColumnSpacing = 4 };
-        AddShortcut(hostCommandsButton, CreateHostMenuIcon(), "Menus", "Host menus and window actions");
+        AddShortcut(hostCommandsButton, CreateHostMenuIcon(), "Menus", "Host menus");
         AddShortcut(textSizeButton, new FontIcon { Glyph = "\uE8E9", FontSize = 16 }, "Text size", "Host text size");
         AddShortcut(clipboardButton, new FontIcon { Glyph = "\uE77F", FontSize = 16 }, "Clipboard", "Clipboard");
         AddShortcut(filesButton, new FontIcon { Glyph = "\uE8B7", FontSize = 16 }, "Files", "Transfer files");

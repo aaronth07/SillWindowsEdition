@@ -1,17 +1,25 @@
 # Build and test Sill for Windows
 
-Use Windows 11 x64, [PowerShell 7](https://github.com/PowerShell/PowerShell/releases), Git and the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0). `global.json` selects SDK 10.0.100 or a newer .NET 10 feature band. NuGet restores Windows App SDK 2.6.5 and the dependencies listed in the projects. A separate checkout of Sill for Mac is optional.
+Use Windows 11 x64, [PowerShell 7](https://github.com/PowerShell/PowerShell/releases), Git and the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0). `global.json` selects SDK 10.0.100 or a newer .NET 10 feature band. NuGet restores Windows App SDK 2.6.5 and the dependencies listed in the projects. The managed display service targets .NET Framework 4.8 and uses its reference assemblies from NuGet. A separate checkout of Sill for Mac is optional.
 
 Run these commands from the repository root.
 
 ```powershell
 dotnet build Sill.Windows.slnx -c Release
+dotnet run --project tests/Sill.Display.Tests -c Release --no-build
 dotnet run --project tests/Sill.Windows.Tests -c Release --no-build
 dotnet run --project tests/Sill.Windows.UiTests -c Release --no-build -- --render-ui artifacts\ui-review
 pwsh ./scripts/package.ps1
 ```
 
-The packaging script writes a ZIP and its SHA-256 checksum to `artifacts`. The ZIP contains the self-contained Windows app, portable guide, optional Mac integrations, licenses and FDK AAC source. The build uses the included x64 codec DLL. See [build-audio-codec.ps1](../scripts/build-audio-codec.ps1) to rebuild it. The executable and `fdk-aac.dll` must stay together.
+The packaging script writes a ZIP and its SHA-256 checksum to `artifacts`. The ZIP contains the self-contained Windows app, portable guide, optional Mac integrations, licenses and FDK AAC source. The build uses the included x64 codec DLL. See [build-audio-codec.ps1](../scripts/build-audio-codec.ps1) to rebuild it. The executable and `fdk-aac.dll` must stay together. The display service is embedded in the app. Optional display setup downloads and verifies the signed VirtualDrivers package and requires Windows elevation. Existing compatible SudoVDA installations can be used as a fallback.
+
+The included x64 display callback is built from [callback.c](../src/Sill.Display/native/callback.c). It gives Windows a native module for the device creation callback. Only the optional display service loads it. To reproduce it with [Zig 0.14.1](https://ziglang.org/download/), run the following commands. A normal build uses the included DLL.
+
+```powershell
+pwsh ./scripts/build-display-callback.ps1 -OutputDirectory ./artifacts/callback
+Get-FileHash ./artifacts/callback/Sill.Display.Native.dll, ./src/Sill.Display/native/win-x64/Sill.Display.Native.dll
+```
 
 ## Media and session tests
 
@@ -74,8 +82,14 @@ The scripts fetch [pinned public revisions](../integrations/macos/upstream-pins.
 The core suite needs no physical virtual monitor or remote peer. The following options affect real devices or the local network. Use a dedicated test environment.
 
 - `--ffmpeg $ffmpeg --native` enumerates monitors and captures desktop content. `--discovery` advertises and resolves a test service on the local network.
-- `--virtual-display-fixture` creates a temporary display and stages a generated window. Windows can animate the topology change and move other windows.
+- With Sill closed, `--display-session adjacent` checks one temporary display, a generated window, changing capture pixels, fixed resolution and cleanup. `--display-session separate` requires Windows to preserve a physical gap and fails if it closes the gap. Both use the managed service if installed, otherwise SudoVDA. Windows may animate or move windows during a topology change.
+- `--display-setup install` and `--display-setup remove` exercise the same elevated setup as Host settings. Installation changes the driver store and registers the Sill service. Use a dedicated test PC and remove the test installation afterward. `--display-readback` only queries the active configuration.
+- `--virtual-display-fixture` exercises SudoVDA mode changes and can attach the display more than once.
 - `Sill.Windows.exe --synthetic` starts a loopback-only host with a generated picture and temporary pairing. It disables desktop input and clipboard access.
+
+## Clean checkout
+
+Restore and build from an isolated checkout with the tools listed above and no sibling projects. The optional display driver is downloaded only when virtual display setup is requested. FFmpeg is required for the media checks above. Document any device or external tool checks that could not run.
 
 ## Release checks
 

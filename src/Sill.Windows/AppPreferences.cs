@@ -17,7 +17,8 @@ internal sealed record SurfaceAppearance(SurfaceBlend Blend = SurfaceBlend.Origi
 internal sealed record AppPreferences(WindowMaterial Material = WindowMaterial.Mica, ForegroundOpacity Foreground = ForegroundOpacity.Clear,
     SurfaceAppearance? Banner = null, SurfaceAppearance? Panels = null, SurfaceAppearance? Accent = null,
     uint AcrylicTint = 0x163C59, InterfaceFont Font = InterfaceFont.Small, int TextSize = 100, bool CloseToTray = true,
-    int? WindowOpacity = null, SurfaceAppearance? Menus = null, bool AutoMacCompatibility = true)
+    int? WindowOpacity = null, SurfaceAppearance? Menus = null, bool AutoMacCompatibility = true,
+    bool ComputerCards = false, string? InstalledFont = null)
 {
     private static readonly SurfaceAppearance DefaultSurface = new();
     internal SurfaceAppearance BannerStyle => Banner ?? DefaultSurface;
@@ -30,11 +31,20 @@ internal sealed record AppPreferences(WindowMaterial Material = WindowMaterial.M
         ForegroundOpacity.Strong => .75, ForegroundOpacity.Opaque => 1, _ => 0
     };
 
+    // WinUI interprets font sources as a family list or a URI with a face fragment.
+    internal static string? FamilyName(string? value)
+    {
+        var name = value?.Trim();
+        return name is { Length: > 0 and <= 255 } && !name.Any(char.IsControl) &&
+            name.IndexOfAny([':', '/', '\\', '#', ',']) < 0 ? name : null;
+    }
+
     internal AppPreferences Validated() => this with
     {
         Material = Enum.IsDefined(Material) ? Material : WindowMaterial.Mica,
         Foreground = Enum.IsDefined(Foreground) ? Foreground : ForegroundOpacity.Clear,
         Font = Enum.IsDefined(Font) ? Font : InterfaceFont.Small,
+        InstalledFont = FamilyName(InstalledFont),
         TextSize = Math.Clamp(TextSize, 85, 150), AcrylicTint = AcrylicTint & 0xFFFFFF,
         WindowOpacity = WindowOpacity is { } opacity ? Math.Clamp(opacity, 0, 100) : null,
         Banner = Banner?.Validated(), Panels = Panels?.Validated(), Accent = Accent?.Validated(), Menus = Menus?.Validated()

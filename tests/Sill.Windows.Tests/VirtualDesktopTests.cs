@@ -1,8 +1,11 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Drawing;
+using System.Net;
+using System.Net.Sockets;
 using Sill.Windows.Desktop;
 using Sill.Windows.Host;
+using Sill.Windows.Protocol;
 using Sill.Windows.Video;
 using static Sill.Windows.Tests.ProtocolTests;
 
@@ -13,8 +16,11 @@ internal static class VirtualDesktopTests
     internal static async Task RunAsync()
     {
         DisplayPlacement();
+        await DisplayServiceTests.RunAsync();
         PlacementLedger();
         MultiPeerViewports();
+        await RetainedOutputAsync();
+        await StagingSessionAsync();
         Check(VirtualDisplayDriver.Compatible([0, 2, 1, 1]) && VirtualDisplayDriver.Compatible([0, 2, 1, 0]) &&
             !VirtualDisplayDriver.Compatible([0, 3, 0, 0]) && !VirtualDisplayDriver.Compatible([0, 2, 1]), "SudoVDA protocol is validated before use");
         Guid owner = Guid.NewGuid();
@@ -56,7 +62,10 @@ internal static class VirtualDesktopTests
             pending[^1] is { Id: VirtualDesktopStops.Choice, Handle: 0, Name: "Virtual Desktop" },
             "virtual desktop is the last selectable stop before its output exists");
         var actual = physical.Append(new DesktopDisplay("owned", "Driver output", new(3840, 0, 1280, 720), false, 3)).ToArray();
-        var ready = VirtualDesktopStops.Build(actual, true, "owned");
+        Check(VirtualDesktopStops.Build(actual, true, null, physical).SequenceEqual(pending) &&
+            VirtualDesktopStops.Build(actual, false, null, physical).SequenceEqual(physical),
+            "an unverified output cannot leak into the desktop list during attachment");
+        var ready = VirtualDesktopStops.Build(actual, true, "OWNED");
         var moved = physical[1] with { Bounds = new(-1920, 0, 1920, 1080) };
         Check(VirtualDesktopStops.Resolve([moved, physical[0]], physical[1]) == moved &&
             VirtualDesktopStops.Resolve(ready, pending[^1]) == ready[^1],
@@ -133,6 +142,15 @@ internal static class VirtualDesktopTests
             await Until(() => desktop.DisplayName != null);
         }
         Check(broken.Current == Guid.Empty && broken.Disposed, "shutdown removes the owned output and closes its driver handle");
+        var interrupted = new FakeBackend { FailAdd = true, FailRemove = 1 };
+        await using (var desktop = new VirtualDesktop(() => interrupted, keepActiveMode: true))
+        {
+            desktop.SetDesired(new(1280, 720));
+            await Until(() => interrupted.Removes == 1 && !desktop.AwaitingIdentity);
+            Check(interrupted.Adds == 1 && interrupted.Current == Guid.Empty &&
+                desktop.Error?.Contains("Injected creation failure") == true, "retry cleanup without reattaching or losing the first error");
+        }
+        await PendingRemovalAsync();
         var delayed = new FakeBackend { AddGate = new(TaskCreationOptions.RunContinuationsAsynchronously) };
         await using (var desktop = new VirtualDesktop(() => delayed))
         {
@@ -189,6 +207,143 @@ internal static class VirtualDesktopTests
         Check(stuck.Current == Guid.Empty && stuck.Removes == 2, "shutdown releases the owned monitor even if restoration is blocked");
     }
 
+    private static async Task PendingRemovalAsync()
+    {
+        var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var second = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var output = new FakeBackend { RemoveGate = first, FailRemove = 1 };
+        bool restore = true;
+        await using (var desktop = new VirtualDesktop(() => output, () => Volatile.Read(ref restore), keepActiveMode: true))
+        {
+            desktop.SetDesired(new(1280, 720));
+            await Until(() => desktop.DisplayName == "owned");
+            desktop.SetDesired(null);
+            await Until(() => Volatile.Read(ref output.RemoveAttempts) == 1);
+            desktop.SetDesired(new(1280, 720));
+            Volatile.Write(ref restore, false);
+            output.RemoveGate = second;
+            first.SetResult();
+            await Until(() => Volatile.Read(ref output.RemoveAttempts) == 2);
+            Check(output.Adds == 1 && output.Current != Guid.Empty && desktop.DisplayName is null && desktop.Busy,
+                "a reconnect cannot reclaim or replace an output while PnP removal is pending");
+            second.SetResult();
+            await Until(() => output.Adds == 2 && desktop.DisplayName == "owned");
+            Check(output.Removes == 1 && output.Operations.Contains("remove-failed"),
+                "removal is retried before the next attachment even if restoration later becomes unavailable");
+        }
+
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var closing = new FakeBackend { RemoveGate = gate };
+        var owner = new VirtualDesktop(() => closing);
+        owner.SetDesired(new(1280, 720));
+        await Until(() => owner.DisplayName == "owned");
+        owner.SetDesired(null);
+        await Until(() => Volatile.Read(ref closing.RemoveAttempts) == 1);
+        Task shutdown = owner.DisposeAsync().AsTask();
+        Task repeated = owner.DisposeAsync().AsTask();
+        owner.SetDesired(new(1920, 1080));
+        Check(!shutdown.IsCompleted && !repeated.IsCompleted && closing.Adds == 1,
+            "shutdown waits for pending removal and rejects a new session");
+        gate.SetResult();
+        await Task.WhenAll(shutdown, repeated);
+        Check(closing.Removes == 1 && closing.Adds == 1 && closing.Disposed,
+            "shutdown completes only after the in-flight removal and closes its backend");
+    }
+
+    private static async Task RetainedOutputAsync()
+    {
+        var output = new FakeBackend { ActivatedMode = new(1920, 1080, 59) };
+        bool restoring = true;
+        await using var desktop = new VirtualDesktop(() => output, () => !Volatile.Read(ref restoring), keepActiveMode: true);
+        desktop.SetDesired(new(1280, 720));
+        await Until(() => desktop.DisplayName == "owned");
+        desktop.SetDesired(null);
+        await Task.Delay(140);
+        Check(desktop.Error is null && desktop.DisplayName is null && desktop.OwnedMode.HasValue,
+            "brief transport loss hides the display but allows a reconnect");
+        desktop.SetDesired(new(900, 1200));
+        Check(desktop.DisplayMode == output.ActivatedMode, "rotation on reconnect does not change the display");
+        desktop.SetDesired(null);
+        await Until(() => desktop.Error is not null);
+        desktop.SetDesired(new(720, 1280, 120));
+        Check(desktop.DisplayMode == output.ActivatedMode && desktop.Error is null,
+            "a viewer joining during restoration immediately reuses the confirmed Windows mode");
+        Volatile.Write(ref restoring, false);
+        desktop.SetDesired(null);
+        await Until(() => output.Removes == 1);
+        Check(output.Adds == 1 && !output.Operations.Contains("change"), "handover uses one output without changing mode");
+    }
+
+    private static async Task StagingSessionAsync()
+    {
+        var output = new FakeBackend();
+        var placement = new FakePlacement { FrameInsets = new(7, 0, 7, 7) };
+        placement.Window = placement.Window with { VisibleBounds = new Rectangle(47, 40, 626, 473) };
+        var original = placement.Window;
+        await using var host = new StreamHost("Test host", "unused", true, () => [], audioCapability: false,
+            windowFixture: placement, displayFixture: () => output);
+        host.ChangeSettings(new(null, null, null, null, null, VirtualDisplay: true));
+        host.SetSharingPaused(true);
+        host.Start();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        var ct = timeout.Token;
+        foreach (var kind in new[] { MessageKind.PairRequest, MessageKind.Ping, MessageKind.Hello })
+        {
+            using var probe = new MemoryStream();
+            await Wire.WriteAsync(probe, kind, Wire.Encode(new { protocol = 2 }), ct);
+            probe.Position = 0;
+            await host.RunSessionAsync(probe, ct);
+            Check(host.Status.Devices == 0 && output.Adds == 0, "pairing, probes and invalid greetings cannot activate a display");
+        }
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var viewer = new TcpClient();
+        await viewer.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port, ct);
+        using var server = await listener.AcceptTcpClientAsync(ct);
+        var session = host.RunSessionAsync(server.GetStream(), ct);
+        var stream = viewer.GetStream();
+        try
+        {
+            await Wire.WriteAsync(stream, MessageKind.Hello, Wire.Encode(new { protocol = 1 }), ct);
+            await Until(() => output.Adds == 1);
+            Check(host.SharingPaused && placement.Places == 0 && output.Requested == new VirtualDisplayMode(1920, 1080),
+                "a paused viewer gets one staging output before selecting an app, without moving a window");
+            host.ChangeSettings(new(null, null, null, null, null, VirtualDesktop: false, VirtualDisplay: false));
+            await Task.Delay(300, ct);
+            Check(output.Adds == 1 && output.Removes == 0 && placement.Places == 0,
+                "temporarily disabling both sharing options retains the blank display for the session");
+            host.ChangeSettings(new(null, null, null, null, null, VirtualDisplay: true));
+            host.SetSharingPaused(false);
+            await Wire.WriteAsync(stream, MessageKind.Viewport, Wire.Encode(new Viewport(1200, 900, 1.5, 60)), ct);
+            await SelectAsync(SourceKind.Window);
+            await Until(() => placement.Window.CaptureBounds == new Rectangle(4096, 0, 800, 600));
+            await SelectAsync(SourceKind.None);
+            await Until(() => placement.Window == original);
+            await SelectAsync(SourceKind.Desktop);
+            await Wire.WriteAsync(stream, MessageKind.Viewport, Wire.Encode(new Viewport(1000, 2000, 1, 120)), ct);
+            await SelectAsync(SourceKind.Window);
+            await Until(() => placement.Window.CaptureBounds == new Rectangle(4096, 0, 540, 1080));
+            host.SetSharingPaused(true);
+            Check(placement.Window == original, "pausing restores the visible app and its outer frame");
+            host.SetSharingPaused(false);
+            await Until(() => placement.Window.CaptureBounds == new Rectangle(4096, 0, 540, 1080));
+        }
+        finally
+        {
+            await timeout.CancelAsync();
+            try { await session; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        }
+        await Until(() => output.Removes == 1);
+        Check(output.Adds == 1 && !output.Operations.Contains("change") && placement.Window == original &&
+            !placement.Tracked && host.Status.Devices == 0,
+            "blank selection, desktop switching, scaled app frames and pause use a single fixed display until final cleanup");
+
+        ValueTask SelectAsync(SourceKind kind) => Wire.WriteAsync(stream, MessageKind.SelectSource,
+            Wire.Encode(new SourceChoice(kind, 1).ToWire()), ct);
+    }
+
     private static void DisplayPlacement()
     {
         DesktopDisplay[] monitors = [
@@ -197,14 +352,28 @@ internal static class VirtualDesktopTests
             new("bottom", "Lower", new(-1600, 1080, 1600, 900), false, 3),
             new("owned", "Virtual", new(4200, -1200, 1280, 720), false, 4)
         ];
-        Check(VirtualDisplayDriver.RightEdgePosition(monitors, "owned", 720) == new Point(1920, 180),
+        Check(VirtualDisplayDriver.DisplayPosition(monitors, "owned", 720, false) == new Point(1920, 180),
             "center on the lower right edge without intersecting a monitor");
-        Check(VirtualDisplayDriver.RightEdgePosition(monitors, "primary", 720) is null &&
-            VirtualDisplayDriver.RightEdgePosition(monitors, "gone", 720) is null,
+        Check(VirtualDisplayDriver.DisplayPosition(monitors, "primary", 720, true) is null &&
+            VirtualDisplayDriver.DisplayPosition(monitors, "gone", 720, true) is null,
             "never reposition the primary or a missing display");
         monitors[3] = monitors[3] with { Bounds = new Rectangle(1920, 180, 1280, 720) };
-        Check(VirtualDisplayDriver.RightEdgePosition(monitors, "owned", 720) is null,
+        Check(VirtualDisplayDriver.DisplayPosition(monitors, "owned", 720, false) is null,
             "an aligned virtual display needs no position change");
+        Check(!VirtualDisplayDriver.Separated(monitors, "owned") &&
+            VirtualDisplayDriver.DisplayPosition(monitors, "owned", 720, true) == new Point(2944, 180),
+            "the default position leaves room between the display and all physical monitors");
+        monitors[3] = monitors[3] with { Bounds = new Rectangle(1920, 1080, 1280, 720) };
+        Check(!VirtualDisplayDriver.Separated(monitors, "owned"), "a single touching corner is not an isolated display");
+        monitors[3] = monitors[3] with { Bounds = new Rectangle(2944, 180, 1280, 720) };
+        Check(VirtualDisplayDriver.Separated(monitors, "owned") &&
+            VirtualDisplayDriver.DisplayPosition(monitors, "owned", 720, true) is null,
+            "an isolated monitor is never repositioned");
+        Check(VirtualDisplayDriver.Separated([monitors[3] with { Primary = true }], "owned"),
+            "a sole headless display requires no gap");
+        Check(VirtualDisplayDriver.StandardMode(new(720, 1560, 60)) == new VirtualDisplayMode(1920, 1080) &&
+            VirtualDisplayDriver.StandardMode(new(2732, 2048, 120)) == new VirtualDisplayMode(3840, 2160, 120),
+            "phone staging uses a fixed full HD display unless higher resolution was requested");
         var mode = VirtualDisplayDriver.ModeRequest(new(1280, 1440));
         VirtualDisplayDriver.SetPosition(mode, new(1920, -180));
         Check(BinaryPrimitives.ReadUInt32LittleEndian(mode.AsSpan(72)) == 0x00580020 &&
@@ -456,23 +625,35 @@ internal static class VirtualDesktopTests
 
     private sealed class FakeBackend : IVirtualDisplayBackend
     {
+        public VirtualDisplayMode? ActivatedMode { get; init; }
+        internal VirtualDisplayMode? Requested;
         internal readonly ConcurrentQueue<string> Operations = new();
         internal Guid Current;
-        internal int Adds, Removes, FailRemove;
+        internal int Adds, Removes, FailRemove, RemoveAttempts;
         internal bool FailAdd, Disposed;
         internal TaskCompletionSource? AddGate;
+        internal TaskCompletionSource? RemoveGate;
         public int WatchdogMilliseconds => 100;
         public async Task<string> AddAsync(Guid owner, VirtualDisplayMode mode, CancellationToken token)
         {
             mode.Validate(); token.ThrowIfCancellationRequested();
             if (Current != Guid.Empty) throw new InvalidOperationException("An owned display already exists.");
+            Requested = mode;
             Current = owner; Adds++; Operations.Enqueue("add");
             if (FailAdd) throw new IOException("Injected creation failure.");
             if (AddGate is not null) await AddGate.Task.WaitAsync(token);
             return "owned";
         }
-        public void Remove(Guid owner)
+        public Task<bool> TryChangeModeAsync(Guid owner, VirtualDisplayMode mode, CancellationToken token)
         {
+            Operations.Enqueue("change");
+            return Task.FromResult(false);
+        }
+        public async ValueTask RemoveAsync(Guid owner)
+        {
+            Interlocked.Increment(ref RemoveAttempts);
+            var wait = RemoveGate;
+            if (wait is not null) await wait.Task;
             Check(owner == Current || Current == Guid.Empty, "controller never removes a foreign display");
             if (FailRemove > 0) { FailRemove--; Operations.Enqueue("remove-failed"); throw new IOException("Injected removal failure."); }
             if (Current != Guid.Empty) { Current = Guid.Empty; Removes++; Operations.Enqueue("remove"); }

@@ -37,21 +37,21 @@ public sealed partial class TestApplication
         var stage = GetPrivateField<RemoteViewport>(viewer, "stage");
         var cursor = GetPrivateField<Canvas>(viewer, "cursorLayer");
         // Change the source underneath a stationary local pointer without sending desktop input.
-        SetPrivateField(viewer, "pointerInsideStage", true);
         callbacks.Pointer!(new RemotePointer(.42, .65, true, 0));
         InvokePrivate(viewer, "PumpRemoteCursor");
         await Task.Delay(80);
+        SetPrivateField(viewer, "lastPointer", new global::Windows.Foundation.Point(stage.ActualWidth / 2, stage.ActualHeight / 2));
         InvokePrivate(viewer, "UpdateRemoteCursorPositionCore", true);
-        if (stage.UsesTransparentCursor || cursor.Visibility != Visibility.Collapsed ||
+        if (!stage.UsesTransparentCursor || cursor.Visibility != Visibility.Visible ||
             GetPrivateField<Canvas>(viewer, "cornerFill").Visibility != Visibility.Collapsed)
-            throw new InvalidOperationException("App viewing did not retain the Windows cursor and crop source corners without corner fills.");
-        SetPrivateField(viewer, "pointerInsideStage", false);
+            throw new InvalidOperationException("App viewing did not show the host cursor and crop source corners without corner fills.");
         InvokePrivate(viewer, "UpdateRemoteCursorPositionCore", false);
-        if (stage.UsesTransparentCursor || cursor.Visibility != Visibility.Visible)
-            throw new InvalidOperationException("The host cursor did not return outside the app picture.");
+        if (stage.UsesTransparentCursor)
+            throw new InvalidOperationException("Windows cursor ownership did not return on picture exit.");
+        await UntilAsync(() => cursor.Visibility == Visibility.Collapsed, "app cursor fade after stationary exit");
         if (viewer.AppWindow.IsVisible)
             throw new InvalidOperationException("Cursor checks exposed the hidden viewer.");
-        Console.WriteLine("PASS direct app hover uses the Windows cursor and restores the host cursor on stationary exit.");
+        Console.WriteLine("PASS app hover shows the host cursor and restores Windows cursor ownership on exit.");
     }
 
     private static async Task CheckSeamlessMenuAsync(ViewerWindow viewer, Grid root, string output)
@@ -179,8 +179,6 @@ public sealed partial class TestApplication
             if (left.IsHitTestVisible || right.Visibility != Visibility.Collapsed || commands.IsHitTestVisible ||
                 !menu.IsHitTestVisible || !viewer.CanRevealSeamlessOnHover(false) || viewer.CanRevealSeamlessOnHover(true))
                 throw new InvalidOperationException("Floating controls intercept hidden areas or reveal while a mouse button is held.");
-            if (Grid.GetColumn(menu) >= Grid.GetColumn(commands))
-                throw new InvalidOperationException("The persistent streaming icon should be at the left edge, ahead of the revealed commands.");
             if (viewer.EnteredFloatingReveal(true, false) || viewer.EnteredFloatingReveal(false, false) ||
                 !viewer.EnteredFloatingReveal(true, false))
                 throw new InvalidOperationException("Floating controls must reveal only after a deliberate hover entry.");
@@ -199,6 +197,9 @@ public sealed partial class TestApplication
             root.UpdateLayout();
             var revealBounds = left.TransformToVisual(root).TransformBounds(new(0, 0, left.ActualWidth, left.ActualHeight));
             var menuBounds = menu.TransformToVisual(root).TransformBounds(new(0, 0, menu.ActualWidth, menu.ActualHeight));
+            var commandBounds = commands.TransformToVisual(root).TransformBounds(new(0, 0, commands.ActualWidth, commands.ActualHeight));
+            if (menuBounds.Width <= 0 || commandBounds.Width <= 0 || menuBounds.Right > commandBounds.Left)
+                throw new InvalidOperationException("The streaming controls must appear to the left of the window commands.");
             if (Math.Abs(revealBounds.Left - menuBounds.Left) > 1 || menuBounds.Right > revealBounds.Right + 1)
                 throw new InvalidOperationException("The floating reveal area does not align with the streaming controls menu.");
             style.SelectedIndex = previousStyle;

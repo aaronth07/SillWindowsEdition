@@ -12,7 +12,7 @@
             <AcrylicBrush x:Key="StreamMenuBrush" TintColor="#2C2C2C" TintOpacity="0.64" TintLuminosityOpacity="0.86" FallbackColor="#2C2C2C" />
             <AcrylicBrush x:Key="ViewerFlyoutBrush" TintColor="#2C2C2C" TintOpacity="0.15" TintLuminosityOpacity="0.86" FallbackColor="#2C2C2C" />
             <AcrylicBrush x:Key="SeamlessGlassBrush" TintColor="#273143" TintOpacity="0.29" TintLuminosityOpacity="0.43" FallbackColor="#303641" />
-            <AcrylicBrush x:Key="SeamlessControlsBrush" Opacity="0.84" TintColor="#23242A" TintOpacity="0.60" TintLuminosityOpacity="0.62" FallbackColor="#333336" />
+            <SolidColorBrush x:Key="SeamlessControlsBrush" Color="#AE35373E" />
         </ResourceDictionary>
         <ResourceDictionary x:Key="Light">
             <SolidColorBrush x:Key="PreviewSelectionBorderBrush" Color="{ThemeResource SystemAccentColorDark1}" />
@@ -24,7 +24,7 @@
             <AcrylicBrush x:Key="StreamMenuBrush" TintColor="#FCFCFC" TintOpacity="0.58" TintLuminosityOpacity="0.78" FallbackColor="#F9F9F9" />
             <AcrylicBrush x:Key="ViewerFlyoutBrush" TintColor="#FCFCFC" TintOpacity="0.08" TintLuminosityOpacity="0.78" FallbackColor="#F9F9F9" />
             <AcrylicBrush x:Key="SeamlessGlassBrush" TintColor="#F1F5FF" TintOpacity="0.33" TintLuminosityOpacity="0.62" FallbackColor="#E8EDF6" />
-            <AcrylicBrush x:Key="SeamlessControlsBrush" Opacity="0.84" TintColor="#FAFAFA" TintOpacity="0.60" TintLuminosityOpacity="0.63" FallbackColor="#F8F8F8" />
+            <SolidColorBrush x:Key="SeamlessControlsBrush" Color="#AE35373E" />
         </ResourceDictionary>
         <ResourceDictionary x:Key="HighContrast">
             <SolidColorBrush x:Key="DeviceIconBackground" Color="{ThemeResource SystemColorWindowColor}" />
@@ -93,8 +93,8 @@
     </Style>
     <Style x:Key="SeamlessControlSurfaceStyle" TargetType="Border">
         <Setter Property="Background" Value="{ThemeResource SeamlessControlsBrush}" />
-        <Setter Property="BorderBrush" Value="{ThemeResource ControlStrokeColorDefaultBrush}" />
-        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="BorderBrush" Value="{ThemeResource TextFillColorPrimaryBrush}" />
+        <Setter Property="BorderThickness" Value="0" />
         <Setter Property="CornerRadius" Value="9" />
     </Style>
     <Style x:Key="ViewerCanvasStyle" TargetType="Grid">
@@ -119,6 +119,21 @@
         <Setter Property="BorderThickness" Value="2" />
         <Setter Property="CornerRadius" Value="8" />
     </Style>
+    <DataTemplate x:Key="HostMenuRow">
+        <Grid MinHeight="32" ColumnSpacing="8" Padding="0,3" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <FontIcon Glyph="&#xE73E;" FontSize="12" Width="16" VerticalAlignment="Center"/>
+            <TextBlock Grid.Column="1" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+            <TextBlock Grid.Column="2" MaxWidth="100" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                       TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+            <FontIcon Grid.Column="3" Glyph="&#xE76C;" FontSize="11" VerticalAlignment="Center"/>
+        </Grid>
+    </DataTemplate>
     <DataTemplate x:Key="AppDrawerRow">
         <Grid ColumnSpacing="10" MinHeight="38">
             <Grid.ColumnDefinitions>

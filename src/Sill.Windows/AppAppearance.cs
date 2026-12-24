@@ -1,7 +1,9 @@
+using Microsoft.Graphics.Canvas.Text;
 using Microsoft.UI;
 using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
 using Windows.UI;
 using Windows.UI.ViewManagement;
@@ -16,6 +18,27 @@ internal static class AppAppearance
         "SillBaseFontFamily", typeof(FontFamily), typeof(AppAppearance), new PropertyMetadata(null));
 
     internal static bool HighContrast => new global::Windows.UI.ViewManagement.AccessibilitySettings().HighContrast;
+
+    // Give all layers of a surface one antialiased edge. A rounded XAML border
+    // with a child can clip its background to a second, aliased contour.
+    internal static T RoundSurface<T>(T surface, float radius) where T : FrameworkElement
+    {
+        void Update()
+        {
+            if (surface.XamlRoot is null) return;
+            var visual = ElementCompositionPreview.GetElementVisual(surface);
+            var clip = visual.Clip as Microsoft.UI.Composition.RectangleClip ?? visual.Compositor.CreateRectangleClip();
+            clip.Right = (float)surface.ActualWidth;
+            clip.Bottom = (float)surface.ActualHeight;
+            clip.TopLeftRadius = clip.TopRightRadius = clip.BottomLeftRadius = clip.BottomRightRadius =
+                new System.Numerics.Vector2(Math.Min(radius, Math.Min(clip.Right, clip.Bottom) / 2));
+            visual.BorderMode = Microsoft.UI.Composition.CompositionBorderMode.Soft;
+            visual.Clip = clip;
+        }
+        surface.Loaded += (_, _) => Update();
+        surface.SizeChanged += (_, _) => Update();
+        return surface;
+    }
     internal static Color Neutral(ElementTheme theme) => theme == ElementTheme.Light ? Color.FromArgb(255, 248, 249, 251) : Color.FromArgb(255, 31, 33, 38);
 
     internal static void ApplyBackdrop(Window window, Panel root, AppPreferences settings)
@@ -207,7 +230,41 @@ internal static class AppAppearance
         return value as SolidColorBrush ?? new SolidColorBrush(value is Color color ? color : Neutral(owner.ActualTheme));
     }
 
-    internal static string? FontName(InterfaceFont font) => font switch
+    private static readonly Lazy<string[]> FontChoices = new(() =>
+    {
+        // Preserve the five saved enum positions and accept both localized and English names.
+        var defaults = Enum.GetValues<InterfaceFont>().Select(font => FontName(font) ?? "Windows default");
+        try
+        {
+            var installed = CanvasTextFormat.GetSystemFontFamilies(global::Windows.System.UserProfile.GlobalizationPreferences.Languages)
+                .Concat(CanvasTextFormat.GetSystemFontFamilies(["en-US"]))
+                .Where(name => AppPreferences.FamilyName(name) == name)
+                .Order(StringComparer.CurrentCultureIgnoreCase);
+            return defaults.Concat(installed).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        }
+        catch (Exception error) when (error is System.Runtime.InteropServices.COMException or ArgumentException or
+            NotSupportedException or TypeLoadException or DllNotFoundException or TypeInitializationException)
+        {
+            return defaults.ToArray();
+        }
+    });
+
+    internal static string[] Fonts => FontChoices.Value;
+
+    internal static int FindFont(string? text)
+    {
+        var requested = AppPreferences.FamilyName(text);
+        return Array.FindIndex(Fonts, name => name.Equals(requested, StringComparison.OrdinalIgnoreCase));
+    }
+
+    internal static int FontIndex(AppPreferences settings)
+    {
+        if (settings.InstalledFont is null) return (int)settings.Font;
+        int index = FindFont(settings.InstalledFont);
+        return index >= 0 ? index : (int)InterfaceFont.Small;
+    }
+
+    private static string? FontName(InterfaceFont font) => font switch
     {
         InterfaceFont.Small => "Segoe UI Variable Small",
         InterfaceFont.Text => "Segoe UI Variable Text",
@@ -218,7 +275,9 @@ internal static class AppAppearance
 
     internal static void ApplyTypography(FrameworkElement root, AppPreferences settings)
     {
-        var family = FontName(settings.Font) is { } name ? new FontFamily(name) : null;
+        int index = FontIndex(settings);
+        var name = index <= (int)InterfaceFont.System ? FontName((InterfaceFont)index) : Fonts[index];
+        var family = name is null ? null : new FontFamily(name);
         double scale = settings.TextSize / 100d;
 
         void Visit(DependencyObject node)

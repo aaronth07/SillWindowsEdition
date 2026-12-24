@@ -11,13 +11,18 @@
     <PlatformTarget>x64</PlatformTarget>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets/Sill.ico</ApplicationIcon>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Product>Sill for Windows</Product>
     <AssemblyTitle>$(Product)</AssemblyTitle>
     <Company>Sill for Windows contributors</Company>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../Sill.Display/DisplayContract.cs" Link="Host/DisplayContract.cs" />
+    <ProjectReference Include="../Sill.Display/Sill.Display.csproj" ReferenceOutputAssembly="false"
+                      SkipGetTargetFrameworkProperties="true" Private="false"
+                      GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained;PublishSingleFile;PublishDir;TargetFramework;IncludeNativeLibrariesForSelfExtract" />
+    <EmbeddedResource Include="../Sill.Display/bin/$(Configuration)/net48/Sill.Display.exe" LogicalName="Sill.Display.exe" />
     <FrameworkReference Include="Microsoft.WindowsDesktop.App.WPF" />
     <Content Include="native/win-x64/fdk-aac.dll" Link="fdk-aac.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <EmbeddedResource Include="Assets/Sill.png" LogicalName="Sill.Windows.BrandMark.png" />

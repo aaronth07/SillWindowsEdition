@@ -341,9 +341,9 @@ public sealed partial class TestApplication
         if (read < 0) Console.WriteLine($"SKIP DWM corner readback: 0x{read:X8}.");
         else if (actual != corner) throw new InvalidOperationException($"DWM corner preference readback was {actual}, expected {corner}.");
         else Console.WriteLine($"PASS DWM rounded corner preference in {(immersive ? "immersive" : "normal")} mode.");
-        int write = WindowChrome.ApplyBorder(handle, immersive);
+        int write = WindowChrome.ApplyBorder(handle);
         if (write < 0) throw new InvalidOperationException($"DWM border write failed: 0x{write:X8}.");
-        if (!immersive && !AppAppearance.HighContrast)
+        if (!AppAppearance.HighContrast)
         {
             // DWM exposes the visible frame width in physical pixels. Its resize hit region is wider.
             int widthResult = DwmGetWindowAttribute(handle, 37, out int physicalPixels, sizeof(int));

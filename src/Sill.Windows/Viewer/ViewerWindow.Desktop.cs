@@ -10,11 +10,14 @@ internal sealed partial class ViewerWindow
 {
     private static PathIcon CreateHostMenuIcon() => new()
     {
-        Width = 18, Height = 16,
+        Width = 16, Height = 16,
         Data = (Geometry)XamlBindingHelper.ConvertValue(typeof(Geometry),
-            "F0 M3,1 H17 A2,2 0 0 1 19,3 V15 A2,2 0 0 1 17,17 H3 A2,2 0 0 1 1,15 V3 A2,2 0 0 1 3,1 Z " +
-            "M3,2.5 H17 A0.5,0.5 0 0 1 17.5,3 V15 A0.5,0.5 0 0 1 17,15.5 H3 A0.5,0.5 0 0 1 2.5,15 V3 A0.5,0.5 0 0 1 3,2.5 Z " +
-            "M2.5,5 H17.5 V6.5 H2.5 Z M5,9 H8 V10.5 H5 Z M10,9 H15 V10.5 H10 Z M5,12 H15 V13.5 H5 Z")
+            "M2,0 H14 A2,2 0 0 1 16,2 V10 L15,9 V2 A1,1 0 0 0 14,1 H2 A1,1 0 0 0 1,2 " +
+            "V12 A1,1 0 0 0 2,13 H8 V14 H2 A2,2 0 0 1 0,12 V2 A2,2 0 0 1 2,0 Z " +
+            "M3.5,3 H12.5 A.5,.5 0 0 1 12.5,4 H3.5 A.5,.5 0 0 1 3.5,3 Z " +
+            "M3.5,6 H7.5 A.5,.5 0 0 1 7.5,7 H3.5 A.5,.5 0 0 1 3.5,6 Z " +
+            "M3.5,9 H7.5 A.5,.5 0 0 1 7.5,10 H3.5 A.5,.5 0 0 1 3.5,9 Z " +
+            "M10,6.5 Q10,5.6 10.8,6.3 L15.8,12 Q16.4,12.8 15.4,12.8 L12.7,12.4 L10.8,15.6 Q10,16.5 10,15.4 Z")
     };
 
     private static bool SupportsDirectDisplaySelection(RemoteCatalog catalog) =>
@@ -44,9 +47,10 @@ internal sealed partial class ViewerWindow
             (SourceChoice.Parse(catalog.Active)?.Kind != SourceKind.Desktop || (catalog.DesktopDisplays ?? 1) > 1);
         string label = catalog is null ? "Show desktop" : DesktopActionLabel(catalog);
         AutomationProperties.SetName(desktopButton, label);
-        ToolTipService.SetToolTip(desktopButton, label);
-        AutomationProperties.SetHelpText(desktopButton, catalog is not null && SupportsDirectDisplaySelection(catalog)
-            ? "Right-click to choose a display." : "Switch to the desktop, then cycle through the host's displays.");
+        bool canChoose = catalog is { DesktopDisplays: > 1 } && SupportsDirectDisplaySelection(catalog);
+        const string choose = "Right-click or press and hold to choose a display.";
+        ToolTipService.SetToolTip(desktopButton, canChoose ? label + "\n" + choose : label);
+        AutomationProperties.SetHelpText(desktopButton, canChoose ? choose : "Switch to the desktop, then cycle through the host's displays.");
     }
 
     private void SwitchDesktop()

@@ -45,6 +45,7 @@ internal sealed partial class ViewerWindow
         if (windowClosed || locked || sources.SelectedItem is not SourceRow { Source.Kind: SourceKind.Window }) return;
         int width = frame.Bgra?.Width ?? frame.Rgb16?.Width ?? frame.Sdr10?.Width ?? frame.Hlg!.Value.Width;
         int height = frame.Bgra?.Height ?? frame.Rgb16?.Height ?? frame.Sdr10?.Height ?? frame.Hlg!.Value.Height;
+        ObserveTitlebar(frame, width, height);
         double scale = stage.XamlRoot?.RasterizationScale ?? 1;
         double zoom = EffectivePictureSize switch
         {

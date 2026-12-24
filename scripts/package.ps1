@@ -7,6 +7,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = Split-Path $PSScriptRoot -Parent
 $project = Join-Path $root 'src/Sill.Windows/Sill.Windows.csproj'
+$displayProject = Join-Path $root 'src/Sill.Display/Sill.Display.csproj'
 [xml]$projectXml = Get-Content -LiteralPath $project -Raw
 $version = @($projectXml.Project.PropertyGroup.Version | Where-Object { $_ })[0]
 if ($version -notmatch '^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$') { throw 'The project version is missing or invalid.' }
@@ -19,6 +20,9 @@ New-Item -ItemType Directory -Path $bundle -Force | Out-Null
 try {
     Push-Location $root
     try {
+        # The helper builds without single-file properties and needs its own restore assets.
+        & $DotNet restore $displayProject
+        if ($LASTEXITCODE -ne 0) { throw "Display service restore failed with exit code $LASTEXITCODE." }
         & $DotNet publish $project -c Release -r win-x64 --self-contained true -o $bundle -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None -p:DebugSymbols=false
         if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE." }
     } finally { Pop-Location }

@@ -64,15 +64,16 @@ internal sealed class WindowMaterialBackdrop(Window window, WindowMaterial mater
     private void UpdateAcrylicContrast()
     {
         if (Material != WindowMaterial.ThinAcrylic || controller is not DesktopAcrylicController acrylic) return;
-        if (configuration?.Theme != SystemBackdropTheme.Dark)
+        if (configuration?.Theme is not (SystemBackdropTheme.Dark or SystemBackdropTheme.Light))
         {
             acrylic.ResetProperties();
             return;
         }
-        // White labels on thin acrylic still need contrast above a bright window.
-        acrylic.TintColor = AppAppearance.Neutral(ElementTheme.Dark);
-        acrylic.TintOpacity = .32f;
+        // Preserve label contrast when the window behind uses the opposite theme.
+        bool light = configuration.Theme == SystemBackdropTheme.Light;
+        acrylic.TintColor = AppAppearance.Neutral(light ? ElementTheme.Light : ElementTheme.Dark);
+        acrylic.TintOpacity = light ? .38f : .32f;
         acrylic.LuminosityOpacity = .75f;
-        acrylic.FallbackColor = AppAppearance.Neutral(ElementTheme.Dark);
+        acrylic.FallbackColor = acrylic.TintColor;
     }
 }

@@ -20,8 +20,10 @@ internal sealed class StreamHost : IAsyncDisposable
     private readonly Func<byte[]> signedInfo;
     private readonly HostPreferencesStore preferences;
     private readonly VirtualDesktop virtualDesktop;
-    private readonly bool virtualDesktopAvailable;
-    private readonly string virtualDesktopNote;
+    private bool virtualDesktopAvailable;
+    private string virtualDesktopNote;
+    private bool displaySetupActive;
+    private volatile bool separateDisplays;
     private readonly HostInputFixture? inputFixture;
     private RemotePen? pen;
     private string virtualDesktopSnapshot = "\n\n";
@@ -58,19 +60,22 @@ internal sealed class StreamHost : IAsyncDisposable
         this.windowFixture = windowFixture;
         windowSize = windowFixture is null ? new(desktop) : new(windowFixture);
         desktopApps = new(() => windowFixture is null ? new SharedWindowSize(desktop) : new SharedWindowSize(windowFixture));
-        virtualDesktop = new(displayFixture ?? VirtualDisplayDriver.Open, () =>
+        virtualDesktop = new(displayFixture ?? (() => VirtualDisplayDriver.OpenForSession(separateDisplays)), () =>
         {
             lock (gate) return desktopApps.Restore() & (!windowSize.HasStage || windowSize.Restore());
-        }, canReplace: _ => false, beforeShutdown: () =>
-            {
-                lock (gate) return desktopApps.Restore() & windowSize.RestoreAfterSharing();
-            });
+        }, beforeShutdown: () =>
+        {
+            lock (gate) return desktopApps.Restore() & windowSize.RestoreAfterSharing();
+        }, keepActiveMode: true);
         preferences = new(synthetic ? null : stateDirectory);
         var saved = preferences.Load();
         settings = saved.Settings with { SendAudio = audioAvailable && saved.Settings.SendAudio,
             VirtualDesktop = virtualDesktopAvailable && saved.Settings.VirtualDesktop,
             VirtualDisplay = virtualDesktopAvailable && saved.Settings.VirtualDisplay };
         fitSharedWindows = saved.FitSharedWindows;
+        pointerSpeed = saved.PointerSpeed;
+        touchInput = saved.TouchInput;
+        separateDisplays = saved.SeparateDisplays;
         highResolutionDisplay = saved.HighResolutionDisplay;
         hardwareEncoding = saved.HardwareEncoding;
         audioEndpoint = saved.AudioEndpoint;
@@ -152,6 +157,9 @@ internal sealed class StreamHost : IAsyncDisposable
     private DesktopDisplay? selectedDisplay;
     private string? DisplayId => selectedDisplay?.Id;
     private Peer? inputOwner;
+    private int pointerSpeed;
+    private bool touchInput;
+    private long savePointerAt;
     private bool interactive;
     private volatile bool pairingVisible;
     private volatile bool sharingPaused;
@@ -318,6 +326,39 @@ internal sealed class StreamHost : IAsyncDisposable
 
     internal bool FitSharedWindows { get { lock (gate) return fitSharedWindows; } }
     internal bool HighResolutionDisplay { get { lock (gate) return highResolutionDisplay; } }
+    internal bool SeparateDisplays => separateDisplays;
+    internal void SetSeparateDisplays(bool enabled)
+    {
+        lock (gate)
+        {
+            if (separateDisplays == enabled) return;
+            separateDisplays = enabled;
+            SavePreferences();
+        }
+    }
+
+    internal bool TryBeginDisplaySetup()
+    {
+        lock (gate)
+        {
+            if (synthetic || displaySetupActive || peers.Count != 0 || virtualDesktop.Busy || lifetime.IsCancellationRequested)
+                return false;
+            return displaySetupActive = true;
+        }
+    }
+
+    internal void FinishDisplaySetup(bool enable)
+    {
+        lock (gate)
+        {
+            if (!displaySetupActive) return;
+            displaySetupActive = false;
+            if (lifetime.IsCancellationRequested) return;
+            (virtualDesktopAvailable, virtualDesktopNote) = VirtualDisplayDriver.Probe();
+            if (enable || !virtualDesktopAvailable)
+                ApplySettings(new(null, null, null, null, null, VirtualDesktop: enable));
+        }
+    }
 
     internal void SetHighResolutionDisplay(bool enabled)
     {
@@ -368,8 +409,33 @@ internal sealed class StreamHost : IAsyncDisposable
             SavePreferences();
         }
     }
-    private void SavePreferences() => preferences.Save(new(settings, shareClipboard, fitSharedWindows, hardwareEncoding, audioEndpoint,
-        clipboardImages, shareFiles, highResolutionDisplay));
+    internal (int Speed, bool Touch, bool Failed) PointerOptions
+    {
+        get { lock (gate) return (pointerSpeed, touchInput, touchInput && peers.Any(peer => peer.Input.TouchFailed)); }
+    }
+
+    internal void SetPointerOptions(int speed, bool asTouch)
+    {
+        if (speed is < 2 or > 30) throw new ArgumentOutOfRangeException(nameof(speed));
+        lock (gate)
+        {
+            if (pointerSpeed == speed && touchInput == asTouch) return;
+            bool modeChanged = touchInput != asTouch;
+            if (modeChanged) ReleaseInput();
+            pointerSpeed = speed;
+            touchInput = asTouch;
+            foreach (var peer in peers) peer.Input.ConfigurePointer(speed, asTouch);
+            if (modeChanged) SavePreferences();
+            else savePointerAt = Environment.TickCount64 + 250;
+        }
+    }
+
+    private void SavePreferences()
+    {
+        savePointerAt = 0;
+        preferences.Save(new(settings, shareClipboard, fitSharedWindows, hardwareEncoding, audioEndpoint,
+            clipboardImages, shareFiles, highResolutionDisplay, pointerSpeed, touchInput, separateDisplays));
+    }
 
     internal void SetPairingVisible(bool visible)
     {
@@ -444,7 +510,7 @@ internal sealed class StreamHost : IAsyncDisposable
             return;
         }
 
-        using var peer = new Peer(connection, CurrentInputTarget, inputFixture?.Pointer)
+        using var peer = new Peer(connection, CurrentInputTarget, inputFixture)
         {
             RemoteRoute = remoteRoute,
             Paired = paired,
@@ -506,14 +572,18 @@ internal sealed class StreamHost : IAsyncDisposable
     {
         lock (gate)
         {
-            if (peer.Cancelled || peers.Count >= MaxPeers) return false;
+            if (displaySetupActive || peer.Cancelled || peers.Count >= MaxPeers) return false;
             var hostInfo = signedInfo();
             if (peers.Count == 0)
             {
                 RefreshDesktop(admittingFirstPeer: true);
                 firstViewerAt = Environment.TickCount64;
             }
+            peer.Input.ConfigurePointer(pointerSpeed, touchInput);
             peers.Add(peer);
+            // Reclaim an output awaiting window restoration before the removal worker
+            // resumes. A fresh output still waits briefly for the first viewport.
+            if (peers.Count == 1 && virtualDesktop.OwnedMode.HasValue) UpdateVirtualDesktop(false);
             imagesGeneration++;
             if (configuration != RequestedCapture()) StopVideo();
             peer.Send(MessageKind.WindowList, Catalog(peer.Paired), interactive);
@@ -926,8 +996,10 @@ internal sealed class StreamHost : IAsyncDisposable
     private void RecordRemotePointer(Peer peer)
     {
         if (synthetic) return;
+        if (lastPointerDriver != peer) lastPointerDriver?.Input.ResetPointer();
         lastPointerDriver = peer;
         lastPointerPosition = DesktopSession.CursorPosition();
+        if (peer.Input.AdjustedPointer) peer.PointerKnown = false;
     }
 
     private async Task SamplePointerAsync()
@@ -946,6 +1018,7 @@ internal sealed class StreamHost : IAsyncDisposable
                 if (lastPointerPosition != cursor)
                 {
                     lastPointerPosition = cursor;
+                    lastPointerDriver?.Input.ResetPointer();
                     lastPointerDriver = null;
                 }
                 double? x = null, y = null;
@@ -963,8 +1036,11 @@ internal sealed class StreamHost : IAsyncDisposable
                 foreach (var peer in peers)
                 {
                     peer.PointerKnown = true;
-                    if (peer != lastPointerDriver)
+                    if (peer != lastPointerDriver || peer.Input.AdjustedPointer)
+                    {
+                        if (peer == lastPointerDriver) peer.Input.PointerReported();
                         peer.Outbox.SetPointer(Wire.Encode(new { x, y, inside = x is not null, seen = peer.InputSeen }));
+                    }
                 }
             }
         }
@@ -1445,6 +1521,7 @@ internal sealed class StreamHost : IAsyncDisposable
             lock (gate)
             {
                 long now = Environment.TickCount64;
+                if (savePointerAt != 0 && now >= savePointerAt) SavePreferences();
                 if (resizeDue > now && now < nextScan) continue;
                 if (now >= resizeDue) resizeDue = 0;
                 if (now >= nextScan || !signal) nextScan = now + (long)PollInterval.TotalMilliseconds;
@@ -1476,15 +1553,16 @@ internal sealed class StreamHost : IAsyncDisposable
         if (settings.VirtualDisplay)
         {
             if (stagingUnavailable) return false;
-            if (stagingStarted == 0) stagingStarted = Environment.TickCount64;
             if (VirtualBoundsReady())
             {
+                if (stagingStarted == 0) stagingStarted = Environment.TickCount64;
                 windowSize.Apply(source.Id, viewports.Latest ?? DefaultVirtualViewport, virtualDisplayBounds);
                 if (StageReady()) { stagingStarted = 0; return true; }
             }
+            else stagingStarted = 0;
             // A maximized or fixed-size app may never fit. Keep the exact selected
             // window as the capture target instead of waiting indefinitely.
-            if (virtualDesktop.Error is not null || Environment.TickCount64 - stagingStarted >= 9000)
+            if (virtualDesktop.Error is not null || (stagingStarted != 0 && Environment.TickCount64 - stagingStarted >= 9000))
             {
                 stagingUnavailable = true;
                 windowSize.RestoreAfterSharing();
@@ -1504,10 +1582,11 @@ internal sealed class StreamHost : IAsyncDisposable
     {
         // A single output belongs to the connected group. Rotation, source selection,
         // privacy pauses and a second viewer must never reconfigure the display.
-        if (peers.Count == 0 || !virtualDesktopAvailable || !(settings.VirtualDesktop || settings.VirtualDisplay))
+        if (peers.Count == 0 || !virtualDesktopAvailable)
             sessionDisplayMode = null;
-        else if (sessionDisplayMode is null && DesktopAvailable() &&
-            (viewports.Latest is not null || Environment.TickCount64 - firstViewerAt >= 400))
+        else if (sessionDisplayMode is null && (settings.VirtualDesktop || settings.VirtualDisplay) &&
+            !pairingVisible && (synthetic || DesktopSession.IsAvailable) &&
+            (virtualDesktop.OwnedMode.HasValue || viewports.Latest is not null || Environment.TickCount64 - firstViewerAt >= 400))
         {
             var viewport = viewports.Latest ?? DefaultVirtualViewport;
             sessionDisplayMode = VirtualDisplayMode.ForViewer(viewport, settings.CaptureScale,
@@ -1536,6 +1615,8 @@ internal sealed class StreamHost : IAsyncDisposable
     private string VirtualDisplayStatus()
     {
         if (virtualDesktop.Error is { } error) return error;
+        if (peers.Count != 0 && sessionDisplayMode.HasValue && !settings.VirtualDisplay && !settings.VirtualDesktop)
+            return "The empty display will disconnect with the last viewer.";
         if (peers.Count == 0 && virtualDesktopAvailable && (settings.VirtualDesktop || settings.VirtualDisplay))
             return virtualDesktop.OwnedDisplayName is null ? "The display connects when a viewer joins and is removed when the last viewer leaves."
                 : "Removing the virtual display…";
@@ -1616,14 +1697,15 @@ internal sealed class StreamHost : IAsyncDisposable
             openWindows = windowFixture.Resolve(TestWindows[0].Id) is { } fixture ? [fixture] : [];
         focusedWindowId = synthetic ? null : FocusedWindowId(openWindows);
         windows = DesktopCatalog.ForSharing(openWindows, focusedWindowId, source.Kind == SourceKind.Window ? source.Id : null);
+        var knownWhileAttaching = virtualDesktop.AwaitingIdentity ? displays : null;
         IReadOnlyList<DesktopDisplay> physicalDisplays = synthetic ? TestDisplays : desktop.Displays();
         if (simulatedDisplay && virtualDesktop.DisplayMode is { } mode && virtualDesktop.DisplayName is { } name)
             physicalDisplays = [.. physicalDisplays, new(name, "Fixture display", new Rectangle(4096, 0, mode.Width, mode.Height), false, (nint)3)];
         observedVirtualOutput = virtualDesktop.DisplayName;
         virtualDisplayBounds = observedVirtualOutput is null ? Rectangle.Empty :
-            physicalDisplays.FirstOrDefault(display => display.Id == observedVirtualOutput)?.Bounds ?? Rectangle.Empty;
+            physicalDisplays.FirstOrDefault(display => VirtualDisplayDriver.SameSource(display.Id, observedVirtualOutput))?.Bounds ?? Rectangle.Empty;
         UpdateDisplays(VirtualDesktopStops.Build(physicalDisplays, settings.VirtualDesktop && virtualDesktop.Error is null,
-            virtualDesktop.OwnedDisplayName));
+            virtualDesktop.OwnedDisplayName, knownWhileAttaching));
         if (source.Kind == SourceKind.Window && !windows.Any(window => window.Id == source.Id))
         {
             // The old app can close while a requested replacement is starting.
@@ -2114,6 +2196,7 @@ internal sealed class StreamHost : IAsyncDisposable
         await lifetime.CancelAsync().ConfigureAwait(false);
         lock (gate)
         {
+            if (savePointerAt != 0) SavePreferences();
             CancelPendingLaunch();
             desktopApps.Restore();
             windowSize.RestoreAfterSharing();
@@ -2154,15 +2237,16 @@ internal sealed class StreamHost : IAsyncDisposable
 
     private sealed record CaptureConfiguration(CaptureTarget Target, VideoProfile Profile, Size SourceSize);
 
-    internal sealed record HostInputFixture(IInputSink Pointer, Func<IRemotePenSink> OpenPen);
+    internal sealed record HostInputFixture(IInputSink Pointer, Func<IRemotePenSink> OpenPen,
+        ISyntheticPointerApi? Touch = null);
 
-    private sealed class Peer(CancellationTokenSource connection, Func<InputTarget?> input, IInputSink? inputSink) : IDisposable
+    private sealed class Peer(CancellationTokenSource connection, Func<InputTarget?> input, HostInputFixture? fixture) : IDisposable
     {
         internal bool Cancelled => connection.IsCancellationRequested;
         internal SessionOutbox Outbox { get; } = new();
         internal bool SupportsHlg { get; init; }
         internal VideoPeerCapabilities? VideoCapabilities { get; init; }
-        internal RemoteInput Input { get; } = new(input, inputSink);
+        internal RemoteInput Input { get; } = fixture is null ? new(input) : new(input, fixture.Pointer, fixture.Touch);
         internal Viewport? Viewport { get; set; }
         internal string? AudioCodec { get; set; }
         internal string[]? AudioOffers { get; init; }
@@ -2209,6 +2293,6 @@ internal sealed class StreamHost : IAsyncDisposable
                 _ = connection.CancelAsync();
         }
 
-        public void Dispose() => Outbox.Dispose();
+        public void Dispose() { Input.Dispose(); Outbox.Dispose(); }
     }
 }

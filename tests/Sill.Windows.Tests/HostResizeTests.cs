@@ -118,10 +118,10 @@ internal static class HostResizeTests
             desktop.SetDesired(new(1280, 720));
             await Until(() => desktop.DisplayName != null);
             desktop.SetDesired(new(1600, 900));
-            await Until(() => desktop.Error != null);
+            await Until(() => desktop.Error != null && uncertain.Removes == 1);
             await Task.Delay(230);
-            Check(desktop.DisplayName is null && uncertain.Probes == 1 && uncertain.Removes == 0,
-                "an uncertain native mode is withheld from capture without replacing the monitor");
+            Check(desktop.DisplayName is null && uncertain.Probes == 1 && uncertain.Adds == 1 && uncertain.Removes == 1,
+                "an unconfirmed mode is removed without another automatic attachment");
             desktop.SetDesired(null);
             desktop.SetDesired(new(1280, 720));
             Check(desktop.DisplayName is null, "a quick off/on cannot publish an unconfirmed mode");
@@ -609,13 +609,14 @@ internal static class HostResizeTests
             return Task.FromResult(SupportsModeChange);
         }
 
-        public void Remove(Guid requestedOwner)
+        public ValueTask RemoveAsync(Guid requestedOwner)
         {
             Check(owner == requestedOwner, "removal targets the fixture session's owned output");
             if (Volatile.Read(ref FailRemoval)) throw new IOException("The generated removal is pending.");
             owner = Guid.Empty;
             lock (gate) mode = null;
             Interlocked.Increment(ref removes);
+            return ValueTask.CompletedTask;
         }
 
         public void Ping() { }

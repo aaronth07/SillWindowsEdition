@@ -27,10 +27,13 @@ internal sealed partial class ViewerWindow
     private readonly ToggleSwitch includeClipboardImages = new() { Header = "Include images", Visibility = Visibility.Collapsed };
     private readonly TextBlock clipboardNote = new() { Text = "Turn on sharing to copy text between Windows and the connected host.", TextWrapping = TextWrapping.Wrap, MaxWidth = 340 };
     private readonly Button copyReceivedClipboard = new() { Content = "Copy received text to Windows", IsEnabled = false };
-    private readonly StackPanel remoteMenuPanel = new() { Spacing = 8, Width = 360 };
-    private readonly ListView remoteMenuList = new() { Height = 330, IsItemClickEnabled = true, SelectionMode = ListViewSelectionMode.None, DisplayMemberPath = nameof(MenuRow.Title) };
-    private readonly TextBlock remoteMenuTitle = new() { Text = "Host menus", FontSize = 18, TextWrapping = TextWrapping.Wrap };
+    private readonly ListView remoteMenuList = new() { MaxHeight = 368, IsItemClickEnabled = true, SelectionMode = ListViewSelectionMode.None };
+    private readonly TextBlock remoteMenuTitle = new() { Text = "Host menus", FontSize = 17, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+        VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
     private readonly TextBlock remoteMenuNote = new() { TextWrapping = TextWrapping.Wrap };
+    private readonly Button remoteMenuBack = new() { Visibility = Visibility.Collapsed };
+    private readonly Stack<(RemoteMenuItem[] Items, string Title)> menuParents = new();
+    private RemoteMenuItem[] visibleMenu = [];
     private RemoteApp[] availableApps = [];
     private string? receivedClipboard;
     private RemoteMenu? menuState;
@@ -42,7 +45,7 @@ internal sealed partial class ViewerWindow
     private bool restoringClipboardPreference;
     private bool clipboardWindowActive = true;
     private bool remoteRoute = true;
-    private sealed record MenuRow(string Title, RemoteMenuItem Item, long? Version);
+    private sealed record MenuRow(RemoteMenuItem Item, long? Version, bool Divider, bool MarkColumn);
 
     internal ViewerCallbacks CreateCallbacks()
     {
@@ -171,7 +174,12 @@ internal sealed partial class ViewerWindow
             for (int i = 0; i < compactLabels.Length; i++)
             {
                 var choice = (RadioButton)displayMode.Items[i];
-                ToolTipService.SetToolTip(choice, fullLabels[i]);
+                SettingsControls.Describe(choice, i switch
+                {
+                    1 => "Fill the window, cropping the edges if needed.",
+                    2 => "Show one picture pixel per screen pixel. Scroll to see areas outside the window.",
+                    _ => "Show the whole picture, leaving space around it if needed."
+                });
                 choice.MinWidth = 0;
                 choice.Width = horizontal ? 90 * scale : double.NaN;
                 ((TextBlock)choice.Content).Text = horizontal ? compactLabels[i] : fullLabels[i];
@@ -191,8 +199,11 @@ internal sealed partial class ViewerWindow
         pictureOptions.Children.Add(pictureHint);
         pictureOptions.Children.Add(scalingFilter);
         pictureOptions.Children.Add(scalingStatus);
+        for (int i = 0; i < seamlessHeaderStyle.Items.Count; i++)
+            SettingsControls.Describe((RadioButton)seamlessHeaderStyle.Items[i], SeamlessHeaderHelp[i]);
         var appearance = new StackPanel { Spacing = 8, Children = { seamlessHeaderStyle,
-            SettingsControls.SwitchRow(showStreamingIcon), SettingsControls.SwitchRow(useAppIcons) } };
+            SettingsControls.SwitchRow(showStreamingIcon, StreamingIconHelp),
+            SettingsControls.SwitchRow(useAppIcons, "Show app icons instead of live window thumbnails in the switcher.") } };
         var windowAppearance = SettingsGroup("Window appearance", appearance);
         pictureOptions.Children.Add(windowAppearance);
         pictureOptions.Children.Add(SettingsGroup("Current playback", diagnostics));
@@ -340,8 +351,8 @@ internal sealed partial class ViewerWindow
     {
         var content = new StackPanel { Spacing = 10 };
         content.Children.Add(PlaybackHeading("Clipboard"));
-        content.Children.Add(SettingsControls.SwitchRow(receiveClipboard));
-        content.Children.Add(SettingsControls.SwitchRow(includeClipboardImages));
+        content.Children.Add(SettingsControls.SwitchRow(receiveClipboard, "Sync copied text between this PC and the connected host when both allow it."));
+        content.Children.Add(SettingsControls.SwitchRow(includeClipboardImages, "Also sync copied pictures when both devices allow image sharing."));
         content.Children.Add(SettingsNote("Sill remembers your choice for each paired computer."));
         var useWindowsClipboard = new Button { Content = "Read text from Windows clipboard" };
         var sendClipboard = new Button { Content = "Send text to host clipboard" };
@@ -504,10 +515,7 @@ internal sealed partial class ViewerWindow
         }
         if (catalog.Locked == true)
         {
-            menuState = null; pendingMenu = null;
-            remoteMenuList.ItemsSource = null;
-            remoteMenuList.IsEnabled = false;
-            menusButton.Flyout?.Hide();
+            ResetHostMenus();
         }
         UpdateClipboardSubscription();
     }
@@ -525,43 +533,128 @@ internal sealed partial class ViewerWindow
         refreshStreamControls?.Invoke();
         streamRequestsSent = false;
         UpdateViewerStreamStatus();
-        menuState = null; pendingMenu = null;
-        remoteMenuList.ItemsSource = null;
-        remoteMenuList.IsEnabled = false;
-        remoteMenuTitle.Text = "Host menus";
-        remoteMenuNote.Text = "Connect to view host menus.";
+        ResetHostMenus();
         appSearch.Text = "";
         availableApps = [];
         FilterApps();
         clipboardNote.Text = "Turn on sharing to copy text between Windows and the connected host.";
     }
 
+    private void ResetHostMenus()
+    {
+        hostCommandsButton.Flyout?.Hide();
+        menuState = null;
+        pendingMenu = null;
+        menuParents.Clear();
+        visibleMenu = [];
+        remoteMenuList.ItemsSource = null;
+        remoteMenuList.IsEnabled = false;
+        remoteMenuTitle.Text = "Host menus";
+        ShowMenuNote("");
+    }
+
+    private void ShowMenuNote(string text)
+    {
+        remoteMenuNote.Text = text;
+        remoteMenuNote.Visibility = text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private bool CanUseHostMenu => controlHost.IsOn && !locked && outbound is not null &&
+        currentCatalog is { AllowsInput: true } && Volatile.Read(ref latestCatalog)?.AllowsInput != false;
+
+    private void RefreshHostMenu()
+    {
+        if (!CanUseHostMenu) return;
+        menuParents.Clear();
+        pendingMenu = null;
+        ShowMenuItems(menuState?.Menus, menuState?.App ?? "Host menus");
+        long token = ++commandToken;
+        if (menuState?.Menus == null || menuState.Stale == true)
+        {
+            pendingMenu = (token, "");
+            remoteMenuList.IsEnabled = false;
+            ShowMenuNote("Loading menus…");
+            _ = MenuRequestTimeoutAsync(token, session);
+        }
+        Send(MessageKind.FetchMenu, new { token });
+    }
+
     private Flyout BuildMenusFlyout()
     {
-        remoteMenuPanel.Children.Add(remoteMenuTitle);
-        var top = new Button { Content = "Top level menus" };
-        top.Click += (_, _) => { if (locked || outbound is null) return; ShowMenuItems(menuState?.Menus, menuState?.App ?? "Host menus"); pendingMenu = null; Send(MessageKind.FetchMenu, new { token = ++commandToken }); };
-        remoteMenuPanel.Children.Add(top); remoteMenuPanel.Children.Add(remoteMenuList); remoteMenuPanel.Children.Add(remoteMenuNote);
+        var panel = new StackPanel { Spacing = 6 };
+        var heading = new Grid { ColumnSpacing = 4 };
+        heading.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        heading.ColumnDefinitions.Add(new());
+        heading.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        var refresh = new Button();
+        SetToolbarIcon(refresh, "\uE72C", "Refresh host menus");
+        refresh.Click += (_, _) => RefreshHostMenu();
+        SetToolbarIcon(remoteMenuBack, "\uE72B", "Back to previous menu");
+        remoteMenuBack.Click += (_, _) =>
+        {
+            if (!CanUseHostMenu || !menuParents.TryPop(out var parent)) return;
+            pendingMenu = null;
+            ShowMenuItems(parent.Items, parent.Title);
+        };
+        Grid.SetColumn(remoteMenuTitle, 1);
+        Grid.SetColumn(refresh, 2);
+        heading.Children.Add(remoteMenuBack);
+        heading.Children.Add(remoteMenuTitle);
+        heading.Children.Add(refresh);
+        panel.Children.Add(heading);
+        panel.Children.Add(remoteMenuList);
+        panel.Children.Add(remoteMenuNote);
+        AutomationProperties.SetLiveSetting(remoteMenuNote, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
+        remoteMenuList.ItemTemplate = (DataTemplate)Application.Current.Resources["HostMenuRow"];
+        remoteMenuList.ContainerContentChanging += (_, args) =>
+        {
+            if (args.InRecycleQueue || args.Item is not MenuRow row ||
+                args.ItemContainer.ContentTemplateRoot is not Grid grid) return;
+            var item = row.Item;
+            string title = PairingManager.CleanLabel(item.Title, "Untitled");
+            string key = string.IsNullOrWhiteSpace(item.Key) ? "" : PairingManager.CleanLabel(item.Key);
+            bool marked = !string.IsNullOrEmpty(item.Mark);
+            grid.BorderThickness = new Thickness(0, row.Divider ? 1 : 0, 0, 0);
+            grid.Children[0].Visibility = row.MarkColumn ? Visibility.Visible : Visibility.Collapsed;
+            grid.Children[0].Opacity = marked ? 1 : 0;
+            ((TextBlock)grid.Children[1]).Text = title;
+            ((TextBlock)grid.Children[2]).Text = key;
+            grid.Children[2].Visibility = key.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            grid.Children[3].Visibility = item.Submenu == true ? Visibility.Visible : Visibility.Collapsed;
+            args.ItemContainer.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+            args.ItemContainer.IsEnabled = item.Enabled != false && item.Id != null && item.Title != null;
+            AutomationProperties.SetName(args.ItemContainer, (marked ? "Selected, " : "") + title +
+                (item.Submenu == true ? ", submenu" : ""));
+            AutomationProperties.SetAcceleratorKey(args.ItemContainer, key);
+            args.Handled = true;
+        };
         remoteMenuList.ItemClick += (_, args) =>
         {
-            if (args.ClickedItem is not MenuRow row || !controlHost.IsOn || row.Item.Enabled == false || row.Item.Separator == true || row.Item.Id is null || row.Item.Title is null || locked || outbound is null || pendingMenu is not null || menuState?.Version is not { } version || row.Version != version || menuState.Stale == true) return;
+            if (args.ClickedItem is not MenuRow row || !CanUseHostMenu || row.Item.Enabled == false ||
+                row.Item.Id is null || row.Item.Title is null || pendingMenu is not null ||
+                menuState?.Version is not { } version || row.Version != version || menuState.Stale == true) return;
             long token = ++commandToken;
             if (row.Item.Submenu == true)
             {
                 pendingMenu = (token, row.Item.Title);
                 remoteMenuList.IsEnabled = false;
                 Send(MessageKind.FetchMenu, new { token, version, id = row.Item.Id, title = row.Item.Title });
-                remoteMenuNote.Text = "Loading menu...";
+                ShowMenuNote("Loading menu…");
                 _ = MenuRequestTimeoutAsync(token, session);
             }
             else
             {
                 Send(MessageKind.PressMenuItem, new { token, version, id = row.Item.Id, title = row.Item.Title });
-                menusButton.Flyout.Hide();
+                hostCommandsButton.Flyout.Hide();
             }
         };
-        var flyout = ScrollableViewerFlyout(remoteMenuPanel, 360);
-        flyout.Opening += (_, _) => { if (!locked && outbound is not null) { pendingMenu = null; ShowMenuItems(menuState?.Menus, menuState?.App ?? "Host menus"); Send(MessageKind.FetchMenu, new { token = ++commandToken }); } };
+        var flyout = ScrollableViewerFlyout(panel, 280);
+        flyout.Opening += (_, _) =>
+        {
+            remoteMenuList.MaxHeight = Math.Clamp(interfaceRoot.ActualHeight - 132, 88, 368);
+            RefreshHostMenu();
+        };
+        flyout.Closed += (_, _) => { pendingMenu = null; menuParents.Clear(); };
         return flyout;
     }
 
@@ -570,16 +663,33 @@ internal sealed partial class ViewerWindow
         if (locked || currentCatalog?.Locked == true || outbound is null || Volatile.Read(ref latestCatalog)?.Locked == true) return;
         if (menu.Menus is not null)
         {
-            menuState = menu; pendingMenu = null; ShowMenuItems(menu.Menus, menu.App ?? "Host menus");
+            bool same = menu.Version == menuState?.Version && menu.BundleID == menuState?.BundleID && menu.App == menuState?.App;
+            menuState = menu;
+            if (!same || menuParents.Count == 0 && pendingMenu?.Title is null or "")
+            {
+                pendingMenu = null;
+                menuParents.Clear();
+                ShowMenuItems(menu.Menus, menu.App ?? "Host menus");
+            }
             if (currentCatalog is { FocusedWindowID: null } catalog && SourceChoice.Parse(catalog.Active)?.Kind == SourceKind.Desktop)
                 UpdateWindowPreviews(catalog);
         }
-        else if (menu.Items is not null && pendingMenu is { } pending && menu.Answering == pending.Token && menu.Version == menuState?.Version)
+        else if (menu.Items is not null && pendingMenu is { } pending && pending.Title.Length > 0 &&
+            menu.Answering == pending.Token && menu.Version == menuState?.Version)
         {
-            ShowMenuItems(menu.Items, pending.Title); pendingMenu = null;
+            if (menuParents.Count >= 32) { RefreshHostMenu(); return; }
+            menuParents.Push((visibleMenu, remoteMenuTitle.Text));
+            pendingMenu = null;
+            ShowMenuItems(menu.Items, pending.Title);
         }
-        if (!string.IsNullOrWhiteSpace(menu.Note)) remoteMenuNote.Text = PairingManager.CleanLabel(menu.Note);
-        if (menu.Stale == true) { if (menuState is not null) menuState = menuState with { Stale = true }; remoteMenuList.IsEnabled = false; remoteMenuNote.Text = "The host menus are waiting for the app to respond. Reopen Host menus to retry."; }
+        if (!string.IsNullOrWhiteSpace(menu.Note)) ShowMenuNote(PairingManager.CleanLabel(menu.Note));
+        if (menu.Stale == true)
+        {
+            pendingMenu = null;
+            if (menuState is not null) menuState = menuState with { Stale = true };
+            remoteMenuList.IsEnabled = false;
+            ShowMenuNote("The app isn’t responding. Refresh to retry.");
+        }
     }
 
     private async Task MenuRequestTimeoutAsync(long token, CancellationTokenSource? owner)
@@ -588,14 +698,26 @@ internal sealed partial class ViewerWindow
         if (windowClosed || !ReferenceEquals(owner, session) || pendingMenu?.Token != token) return;
         pendingMenu = null;
         remoteMenuList.IsEnabled = false;
-        remoteMenuNote.Text = "The host did not answer. Choose Top level menus to retry.";
+        ShowMenuNote("The host didn’t respond. Refresh to retry.");
     }
 
     private void ShowMenuItems(RemoteMenuItem[]? items, string title)
     {
+        visibleMenu = items ?? [];
+        remoteMenuBack.Visibility = menuParents.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
         remoteMenuTitle.Text = PairingManager.CleanLabel(title, "Host menus");
-        remoteMenuList.ItemsSource = (items ?? []).Where(item => item.Separator != true).Select(item => new MenuRow($"{(string.IsNullOrEmpty(item.Mark) ? "" : "Selected: ")}{PairingManager.CleanLabel(item.Title, "Untitled")}{(string.IsNullOrEmpty(item.Key) ? "" : "  " + PairingManager.CleanLabel(item.Key))}{(item.Enabled == false ? " (unavailable)" : "")}{(item.Submenu == true ? " >" : "")}", item, menuState?.Version)).ToArray();
+        AutomationProperties.SetName(remoteMenuList, remoteMenuTitle.Text);
+        bool marks = visibleMenu.Any(item => !string.IsNullOrEmpty(item.Mark));
+        bool divider = false;
+        var rows = new List<MenuRow>();
+        foreach (var item in visibleMenu)
+        {
+            if (item.Separator == true) { divider = rows.Count > 0; continue; }
+            rows.Add(new(item, menuState?.Version, divider, marks));
+            divider = false;
+        }
+        remoteMenuList.ItemsSource = rows;
         remoteMenuList.IsEnabled = menuState?.Stale != true;
-        remoteMenuNote.Text = items is null ? "Waiting for the host menu list." : items.Length == 0 ? "The host has no menu items available." : "Choose a menu or command.";
+        ShowMenuNote(items is null ? "Loading menus…" : rows.Count == 0 ? "No menus available." : "");
     }
 }

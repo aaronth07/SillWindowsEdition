@@ -106,35 +106,63 @@ internal sealed class AppSettingsPage : Grid
         var content = Page();
         content.Children.Add(Section("App behavior"));
         var launch = new ToggleSwitch { Header = "Launch at sign-in" };
-        var startupNote = Note("Sill starts in the Windows notification area when you sign in.");
+        const string startupHelp = "Sill starts in the Windows notification area when you sign in.";
+        var startupNote = Note(startupHelp);
+        var useThisCopy = new Button { Content = "Use this copy", Visibility = Visibility.Collapsed };
+        SettingsControls.Describe(useThisCopy, "Replace the registered copy of Sill with this one at sign-in.");
+        var startupRow = SettingsControls.Preference(launch, startupNote);
+        SetColumn(useThisCopy, 1);
+        startupRow.Children.Add(useThisCopy);
+        StartupSnapshot displayed = default;
         void ReadStartup()
         {
+            useThisCopy.Visibility = Visibility.Collapsed;
+            launch.Visibility = Visibility.Visible;
             try
             {
-                var value = startup.GetState();
-                launch.IsOn = value == StartupRegistrationState.CurrentExecutable;
-                launch.IsEnabled = value != StartupRegistrationState.OtherCommand;
-                startupNote.Text = launch.IsEnabled ? "Sill starts in the Windows notification area when you sign in." :
-                    "Another copy of Sill is registered. Disable launch at sign-in from that copy to switch.";
+                displayed = startup.Inspect();
+                launch.IsOn = displayed.State == StartupRegistrationState.CurrentExecutable;
+                launch.IsEnabled = displayed.State is StartupRegistrationState.Disabled or StartupRegistrationState.CurrentExecutable;
+                startupNote.Text = displayed.State switch
+                {
+                    StartupRegistrationState.OtherCopy => "Another copy of Sill is registered.",
+                    StartupRegistrationState.OtherCommand => "A different command uses Sill’s startup entry.",
+                    StartupRegistrationState.BlockedByWindows => "Windows has disabled startup. Check Startup apps in Windows Settings.",
+                    _ => startupHelp
+                };
+                if (displayed.State == StartupRegistrationState.OtherCopy)
+                {
+                    launch.Visibility = Visibility.Collapsed;
+                    startupRow.Visibility = Visibility.Visible;
+                    useThisCopy.Visibility = Visibility.Visible;
+                }
             }
             catch (Exception error) when (error is UnauthorizedAccessException or IOException or System.Security.SecurityException)
             {
+                launch.IsOn = false;
                 launch.IsEnabled = false;
                 startupNote.Text = "Windows did not allow Sill to read its startup registration.";
             }
         }
         refresh.Add(_ => ReadStartup());
-        launch.Toggled += (_, _) =>
+        void ChangeStartup(Action change)
         {
             if (updating) return;
-            try { startup.SetEnabled(launch.IsOn); }
-            catch (Exception error) when (error is UnauthorizedAccessException or IOException or System.Security.SecurityException or InvalidOperationException)
+            try
+            {
+                change();
+                if (Equals(feedback.Title, "Startup setting unavailable")) feedback.IsOpen = false;
+            }
+            catch (Exception error) when (error is UnauthorizedAccessException or IOException or System.Security.SecurityException
+                or InvalidOperationException or WaitHandleCannotBeOpenedException)
             {
                 Report("Windows could not change launch at sign-in. Check the Startup apps page in Windows Settings.", "Startup setting unavailable");
             }
             Refresh();
-        };
-        content.Children.Add(Card(SettingsControls.Preference(launch, startupNote)));
+        }
+        launch.Toggled += (_, _) => ChangeStartup(() => startup.SetEnabled(launch.IsOn));
+        useThisCopy.Click += (_, _) => ChangeStartup(() => startup.UseThisCopy(displayed));
+        content.Children.Add(Card(startupRow));
         var close = new ToggleSwitch { Header = "Keep Sill in the tray when I close the viewer" };
         close.Toggled += (_, _) => Save(p => p with { CloseToTray = close.IsOn });
         refresh.Add(p => close.IsOn = p.CloseToTray);
@@ -154,11 +182,13 @@ internal sealed class AppSettingsPage : Grid
         page.Children.Add(Section("Window"));
         var material = Choose("Background", new[] { "Mica", "Mica Alt", "Acrylic", "Solid", "Thin acrylic" },
             p => (int)p.Material, (p, i) => p with { Material = (WindowMaterial)i });
+        SettingsControls.Describe(material, "Mica uses your wallpaper colors. Acrylic blurs the windows behind Sill. Solid uses the theme color.");
         var windowFields = new StackPanel { Spacing = 10 };
         windowFields.Children.Add(material);
         var materialNote = Note("");
         windowFields.Children.Add(materialNote);
-        var foreground = SettingsControls.Slider("Window tint opacity", 0, 100, 5);
+        var foreground = SettingsControls.Slider("Window tint opacity", 0, 100, 5,
+            "Increase the tint to make text easier to read over a bright or busy background.");
         windowFields.Children.Add(SettingsControls.WithValue(foreground, value => $"{value:0}%"));
         page.Children.Add(Card(windowFields));
         foreground.ValueChanged += (_, args) => QueueSliderEdit(foreground, p => p with { WindowOpacity = (int)args.NewValue });
@@ -188,6 +218,7 @@ internal sealed class AppSettingsPage : Grid
             IsColorChannelTextInputVisible = false
         };
         AutomationProperties.SetName(picker, "Luminous acrylic tint");
+        SettingsControls.Describe(picker, "Choose the tint shared by all surfaces set to Luminous acrylic.");
         // Apply the chosen color on demand instead of writing settings for every picker movement.
         var applyTint = new Button { Content = "Apply tint" };
         applyTint.Click += (_, _) => Save(p => p with { AcrylicTint = AppAppearance.Rgb(picker.Color) });
@@ -205,9 +236,23 @@ internal sealed class AppSettingsPage : Grid
         page.Children.Add(tint);
         page.Children.Add(Section("Text"));
         var textFields = new StackPanel { Spacing = 10 };
-        textFields.Children.Add(Choose("Font", new[] { "Segoe UI Variable Small", "Segoe UI Variable Text", "Segoe UI Variable Display", "Segoe UI", "Windows default" },
-            p => (int)p.Font, (p, i) => p with { Font = (InterfaceFont)i }));
-        var size = SettingsControls.Slider("Text size", 85, 150);
+        var font = Choose("Font", AppAppearance.Fonts, AppAppearance.FontIndex,
+            (p, i) => i <= (int)InterfaceFont.System
+                ? p with { Font = (InterfaceFont)i, InstalledFont = null }
+                : p with { Font = InterfaceFont.Small, InstalledFont = AppAppearance.Fonts[i] });
+        font.IsEditable = true;
+        font.IsTextSearchEnabled = true;
+        font.TextSubmitted += (_, args) =>
+        {
+            args.Handled = true;
+            int index = AppAppearance.FindFont(args.Text);
+            if (index < 0) index = AppAppearance.FontIndex(store.Current);
+            font.SelectedIndex = index;
+            font.Text = AppAppearance.Fonts[index];
+        };
+        SettingsControls.Describe(font, "Choose an installed font or type its family name and press Enter.");
+        textFields.Children.Add(font);
+        var size = SettingsControls.Slider("Text size", 85, 150, help: "Resize text in Sill. Use the viewer’s text size control to change the remote picture.");
         refresh.Add(p => size.Value = p.TextSize);
         size.ValueChanged += (_, args) => QueueSliderEdit(size, p => p with { TextSize = (int)Math.Round(args.NewValue) });
         textFields.Children.Add(SettingsControls.WithValue(size, value => $"{value:0}%"));
@@ -215,7 +260,7 @@ internal sealed class AppSettingsPage : Grid
         var reset = new Button { Content = "Reset appearance" };
         reset.Click += (_, _) => Save(p => p with { Material = WindowMaterial.Mica, Foreground = ForegroundOpacity.Clear,
             Banner = null, Panels = null, Accent = null, Menus = null, AcrylicTint = 0x163C59,
-            Font = InterfaceFont.Small, TextSize = 100, WindowOpacity = null });
+            Font = InterfaceFont.Small, InstalledFont = null, TextSize = 100, WindowOpacity = null });
         page.Children.Add(reset);
         return page;
     }
@@ -228,9 +273,10 @@ internal sealed class AppSettingsPage : Grid
         var bannerTitle = new TextBlock { Text = "Sill", FontSize = 20, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
         var bannerDetail = new TextBlock { Text = "Remote apps and desktops", TextWrapping = TextWrapping.Wrap };
         var gradient = AppAppearance.BannerGradient();
-        var banner = new Border { Background = gradient, CornerRadius = new(8), Padding = new(16),
+        var banner = new Border { Background = gradient, Padding = new(16),
             Child = new StackPanel { Spacing = 4, Children = { bannerTitle, bannerDetail } } };
-        var bannerMaterial = new Border { CornerRadius = new(8), Child = banner };
+        var bannerMaterial = new Border();
+        var bannerLayers = AppAppearance.RoundSurface(new Grid { Children = { bannerMaterial, banner } }, 8);
         var example = new Grid { ColumnSpacing = 12 };
         example.ColumnDefinitions.Add(new() { Width = new(1, GridUnitType.Star) });
         example.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
@@ -240,7 +286,7 @@ internal sealed class AppSettingsPage : Grid
         SetColumn(sample, 1);
         example.Children.Add(sample);
         var card = Card(example);
-        var contents = new StackPanel { Spacing = 8, Children = { Section("Preview"), bannerMaterial, card } };
+        var contents = new StackPanel { Spacing = 8, Children = { Section("Preview"), bannerLayers, card } };
         var preview = new Border { Child = contents };
         void Apply()
         {
@@ -259,7 +305,7 @@ internal sealed class AppSettingsPage : Grid
         var title = Section("Sill for Windows");
         title.FontSize = 24;
         var details = new StackPanel { Spacing = 12, Children = {
-            title, Note($"Version {typeof(AppSettingsPage).Assembly.GetName().Version!.ToString(3)}"),
+            title, Note($"Version {AppInstance.DisplayVersion}"),
             Note("Share Windows apps and desktops with paired devices, or view another computer running Sill."),
             new HyperlinkButton { Content = "Upstream Sill and protocol", HorizontalAlignment = HorizontalAlignment.Left,
                 NavigateUri = new Uri("https://github.com/Saffsanity/sill") },
@@ -283,8 +329,9 @@ internal sealed class AppSettingsPage : Grid
         var choice = Choose("Blend type", new[] { "Original", "Show window background", "Color overlay", "Acrylic", "Thin acrylic", "Luminous acrylic" },
             p => (int)read(p).Blend, (p, i) => set(p, read(p) with { Blend = (SurfaceBlend)i }));
         AutomationProperties.SetName(choice, label + " blend type");
+        SettingsControls.Describe(choice, "Keep the original color or blend it with the window background, an overlay or a blur.");
         fields.Children.Add(choice);
-        var strength = SettingsControls.Slider("Blend amount", 0, 100);
+        var strength = SettingsControls.Slider("Blend amount", 0, 100, help: "Adjust the strength of the selected effect for this surface.");
         AutomationProperties.SetName(strength, label + " blend amount");
         fields.Children.Add(SettingsControls.WithValue(strength, value => $"{value:0}%"));
         var expander = new Expander

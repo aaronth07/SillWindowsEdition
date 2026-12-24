@@ -33,13 +33,8 @@ internal sealed record DisplayBinding(long Adapter, uint Source, string Name, st
             if ((BinaryPrimitives.ReadUInt32LittleEndian(path[68..]) & 1) == 0 ||
                 BinaryPrimitives.ReadUInt32LittleEndian(path[60..]) == 0) return null;
 
-            // DISPLAYCONFIG_TARGET_DEVICE_NAME ends with WCHAR monitorDevicePath[128].
-            byte[] monitor = new byte[420];
-            BinaryPrimitives.WriteUInt32LittleEndian(monitor, 2);
-            BinaryPrimitives.WriteInt32LittleEndian(monitor.AsSpan(4), monitor.Length);
-            path.Slice(20, 12).CopyTo(monitor.AsSpan(8));
-            if (query(monitor) != 0 || query(source) != 0) return null;
-            string device = ReadName(monitor.AsSpan(164));
+            string device = MonitorName(path, query);
+            if (query(source) != 0) return null;
             string name = ReadName(source.AsSpan(20));
             if (string.IsNullOrWhiteSpace(device) || string.IsNullOrWhiteSpace(name)) return null;
             // Separate CCD source identifiers can still refer to a single GDI
@@ -57,6 +52,16 @@ internal sealed record DisplayBinding(long Adapter, uint Source, string Name, st
                 BinaryPrimitives.ReadUInt32LittleEndian(path[8..]), name, device);
         }
         return null;
+    }
+
+    internal static string MonitorName(ReadOnlySpan<byte> path, Func<byte[], int> query)
+    {
+        // DISPLAYCONFIG_TARGET_DEVICE_NAME ends with WCHAR monitorDevicePath[128].
+        byte[] monitor = new byte[420];
+        BinaryPrimitives.WriteUInt32LittleEndian(monitor, 2);
+        BinaryPrimitives.WriteInt32LittleEndian(monitor.AsSpan(4), monitor.Length);
+        path.Slice(20, 12).CopyTo(monitor.AsSpan(8));
+        return query(monitor) == 0 ? ReadName(monitor.AsSpan(164)) : "";
     }
 
     private static string ReadName(ReadOnlySpan<byte> bytes)

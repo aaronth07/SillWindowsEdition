@@ -46,10 +46,10 @@ internal sealed partial class ViewerWindow
         var bitrate = StreamChoice("Quality", ["Follow host", "4 Mbps", "8 Mbps", "15 Mbps", "25 Mbps", "40 Mbps", "80 Mbps", "150 Mbps"]);
         var resolution = StreamChoice("Resolution", ["Follow host", "Standard (1×)", "High (2×)"]);
         var requests = new StackPanel { Spacing = 8 };
-        requests.Children.Add(SettingsControls.Row("Quality", bitrate, "Target bitrate at 60 fps. Changes apply to all viewers."));
-        requests.Children.Add(SettingsControls.Row("Resolution", resolution, "Request a capture scale for the shared stream."));
+        requests.Children.Add(SettingsControls.Row("Quality", bitrate, "Higher bitrates preserve more detail in motion and use more bandwidth. Changes affect everyone watching."));
+        requests.Children.Add(SettingsControls.Row("Resolution", resolution, "High requests twice the capture scale for sharper text. The host may limit the picture size."));
         requests.Children.Add(SettingsControls.Row("Frame rate", frameRate, "Automatic follows this display up to 120 fps, or 60 fps on remote connections and in energy saver."));
-        requests.Children.Add(SettingsControls.Row("Request HDR", requestHdr, "Request HDR on the next connection."));
+        requests.Children.Add(SettingsControls.Row("Request HDR", requestHdr, "Request HDR on the next connection. Sill uses SDR if the host, picture or display does not support HDR."));
         requests.Children.Add(hdrStatus);
         panel.Children.Add(new Border { Child = requests, CornerRadius = new(8), BorderThickness = new(1),
             Padding = new(12), Style = (Style)Application.Current.Resources["HostSettingsCard"] });
@@ -61,6 +61,10 @@ internal sealed partial class ViewerWindow
         var chroma = new ToggleSwitch { Header = "Full color resolution (4:4:4)" };
         var audioCodec = StreamChoice("Preferred audio codec", ["Automatic", "AAC-ELD", "PCM 16-bit"]);
         var audioChannels = StreamChoice("Preferred audio channels", ["Mono (PCM)", "Stereo", "5.1 (PCM)", "7.1 (PCM)"]);
+        SettingsControls.Describe(codec, "Automatic requests a format both devices support. AV1 can save bandwidth but takes more processing on older PCs.");
+        SettingsControls.Describe(depth, "10-bit video reduces banding in gradients on compatible devices. It can also be used with SDR.");
+        SettingsControls.Describe(audioCodec, "AAC-ELD compresses sound for low delay. PCM sends uncompressed audio and uses more bandwidth.");
+        SettingsControls.Describe(audioChannels, "Request stereo or a matching speaker layout. Surround needs PCM and compatible audio devices at both ends.");
         var capabilityNote = SettingsNote("");
         void RefreshAvailability()
         {
@@ -109,7 +113,7 @@ internal sealed partial class ViewerWindow
         audioCodec.SelectionChanged += (_, _) => { if (!loading && audioCodec.SelectedIndex >= 0) ChangeMedia(mediaPreferences with { AudioCodec = audioCodec.SelectedIndex switch { 1 => "aac-eld", 2 => "pcm-s16le", _ => "auto" } }); };
         audioChannels.SelectionChanged += (_, _) => { if (!loading && audioChannels.SelectedIndex >= 0) ChangeMedia(mediaPreferences with { AudioChannels = audioChannels.SelectedIndex switch { 0 => 1, 2 => 6, 3 => 8, _ => 2 } }); };
         panel.Children.Add(SettingsGroup("Video format", new StackPanel { Spacing = 10, Children = {
-            codec, depth, SettingsControls.SwitchRow(chroma), capabilityNote } }));
+            codec, depth, SettingsControls.SwitchRow(chroma, "Keeps the color of every pixel for clearer colored text. Both devices must support 4:4:4."), capabilityNote } }));
         panel.Children.Add(SettingsGroup("Audio format", new StackPanel { Spacing = 10, Children = { audioCodec, audioChannels,
             SettingsNote("Macs use AAC-ELD stereo. Surround requires a Windows desktop and matching audio outputs.") } }));
         panel.Children.Add(BuildMacCompatibilitySettings());
@@ -125,10 +129,10 @@ internal sealed partial class ViewerWindow
         var note = SettingsNote("Changes apply to everyone watching this host.");
         content.Children.Add(note);
         bool loading = false;
-        (ToggleSwitch Toggle, Grid Row) Add(string title, Func<SettingsChange, bool, SettingsChange> change)
+        (ToggleSwitch Toggle, Grid Row) Add(string title, string help, Func<SettingsChange, bool, SettingsChange> change)
         {
             var toggle = new ToggleSwitch();
-            var row = SettingsControls.Row(title, toggle, title);
+            var row = SettingsControls.Row(title, toggle, help);
             content.Children.Add(row);
             toggle.Toggled += (_, _) =>
             {
@@ -137,11 +141,11 @@ internal sealed partial class ViewerWindow
             };
             return (toggle, row);
         }
-        var speed = Add("Prioritize encoding speed", (request, on) => request with { PrioritizeSpeed = on });
-        var stage = Add("Virtual display for apps", (request, on) => request with { VirtualDisplay = on });
-        var desktop = Add("Virtual desktop", (request, on) => request with { VirtualDesktop = on });
-        var launch = Add("Open apps on the virtual desktop", (request, on) => request with { VirtualDesktopApps = on });
-        var sound = Add("Send audio", (request, on) => request with { SendAudio = on });
+        var speed = Add("Prioritize encoding speed", "Ask the host to encode frames faster. Fine detail may soften at the same bitrate.", (request, on) => request with { PrioritizeSpeed = on });
+        var stage = Add("Virtual display for apps", "Move the shared app to a separate screen on the host so it can fit the viewer.", (request, on) => request with { VirtualDisplay = on });
+        var desktop = Add("Virtual desktop", "Ask the host to add a temporary screen to the desktop list.", (request, on) => request with { VirtualDesktop = on });
+        var launch = Add("Open apps on the virtual desktop", "Place newly opened apps on the temporary screen while viewing it.", (request, on) => request with { VirtualDesktopApps = on });
+        var sound = Add("Send audio", "Share sound from the host with connected viewers. Use Mute to silence only this PC.", (request, on) => request with { SendAudio = on });
         var status = SettingsNote("");
         content.Children.Add(status);
         void Show((ToggleSwitch Toggle, Grid Row) control, bool? value, bool enabled)
@@ -191,16 +195,33 @@ internal sealed partial class ViewerWindow
 
     private StackPanel BuildLocalPlaybackSettings()
     {
-        var renderer = SettingsControls.DropDown("SDR renderer", ["Automatic", "Windows compositor", "Direct2D (Direct3D 11)"]);
-        var vsync = SettingsControls.DropDown("DirectX presentation", ["Renderer default", "Sync to display refresh", "Low latency"]);
+        string[] rendererHelp = [
+            "Windows draws the picture unless a scaling filter or timing setting needs Direct2D.",
+            "Windows handles SDR scaling and timing. Custom scaling filters are unavailable.",
+            "Direct2D uses the graphics processor to scale the picture with your chosen filter."
+        ];
+        string[] timingHelp = [
+            "The renderer decides when to show each frame.",
+            "Wait for each display refresh for steadier motion. This can add a little delay.",
+            "Show each frame as soon as it is ready. Motion may look less even."
+        ];
+        var renderer = SettingsControls.DropDown("SDR renderer", ["Automatic", "Windows compositor", "Direct2D (Direct3D 11)"],
+            "Choose how this PC draws standard dynamic range video. Changes apply immediately.", rendererHelp);
+        var vsync = SettingsControls.DropDown("DirectX presentation", ["Renderer default", "Sync to display refresh", "Low latency"],
+            "Choose when DirectX shows each frame. This does not change the frame rate sent by the host.", timingHelp);
+        var rendererNote = SettingsNote("");
+        var timingNote = SettingsNote("");
         var hardware = new ToggleSwitch { Header = "Use hardware video decoding" };
         var output = new ComboBox { Header = "Audio output on this PC", HorizontalAlignment = HorizontalAlignment.Stretch,
             DisplayMemberPath = nameof(AudioEndpointChoice.Name) };
+        SettingsControls.Describe(output, "Play remote sound through these speakers or headphones. Windows default follows your system setting.");
         bool loading = true;
         var video = new StackPanel { Spacing = 10, Children = {
-            PlaybackHeading("Video playback"), renderer, vsync,
-            SettingsNote("Renderer and presentation changes apply live."),
-            SettingsControls.Preference(hardware, SettingsNote("Applies on the next connection.")) } };
+            PlaybackHeading("Video playback"),
+            new StackPanel { Spacing = 4, Children = { renderer, rendererNote } },
+            new StackPanel { Spacing = 4, Children = { vsync, timingNote } },
+            SettingsControls.Preference(hardware, SettingsNote("Use the GPU to reduce CPU load. Applies on the next connection."),
+                "Sill falls back to software when the GPU cannot decode the stream. Turn this off to use the CPU.") } };
         var audio = new StackPanel { Spacing = 10, Children = {
             PlaybackHeading("Audio output"), output,
             SettingsNote("Audio output changes take effect on the next connection.") } };
@@ -224,6 +245,10 @@ internal sealed partial class ViewerWindow
             {
                 renderer.SelectedIndex = mediaPreferences.Renderer;
                 vsync.SelectedIndex = mediaPreferences.VSync;
+                rendererNote.Text = rendererHelp[mediaPreferences.Renderer];
+                timingNote.Text = mediaPreferences.Renderer == 1
+                    ? "With the Windows compositor, this setting applies only to HDR video."
+                    : timingHelp[mediaPreferences.VSync];
                 hardware.IsOn = mediaPreferences.HardwareDecoding;
                 var endpoints = AudioEndpoints.Playback(mediaPreferences.AudioEndpoint);
                 output.ItemsSource = endpoints;

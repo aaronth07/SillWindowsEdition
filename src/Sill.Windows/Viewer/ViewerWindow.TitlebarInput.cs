@@ -34,15 +34,16 @@ internal sealed partial class ViewerWindow
     private Point lastDragPoint;
     private bool selectingTitlebarText;
 
-    private bool CanUseTitlebarInput => isSeamless && !HasSeamlessTitleStrip && CanControl &&
-        !windowClosed && sourceRequest is null && session is { IsCancellationRequested: false } &&
+    private bool CanUseTitlebarInput => isSeamless && !HasSeamlessTitleStrip && !locked &&
+        imageWidth > 0 && imageHeight > 0 && !windowClosed && sourceRequest is null &&
+        session is { IsCancellationRequested: false } &&
         Volatile.Read(ref pictureResetPending) == 0;
 
     private bool IsCurrentTitlebarWindow(uint window)
     {
         if (!CanUseTitlebarInput || sources.SelectedItem is not SourceRow { Source.Kind: SourceKind.Window } row ||
             row.Source.Id != window || currentCatalog is not { } catalog || SourceChoice.Parse(catalog.Active) != row.Source) return false;
-        return Volatile.Read(ref latestCatalog) is not { } next || next.Locked != true && SourceChoice.Parse(next.Active) == row.Source;
+        return Volatile.Read(ref latestCatalog) is not { } next || next.AllowsInput && SourceChoice.Parse(next.Active) == row.Source;
     }
 
     private TitlebarTarget TitlebarTargetAt(Point point)
@@ -53,14 +54,32 @@ internal sealed partial class ViewerWindow
             position, imageWidth, imageHeight);
     }
 
-    // The original press owns the gesture until release, even if a later AX reply changes the target.
+    // Unmodified Sill has no accessibility hit test. Only reserve empty space
+    // in the Mac title bar. Buttons, fields, files and modified drags stay remote.
+    private bool IsLocalTitlebarDrag(uint window, Point point, TitlebarTarget target)
+    {
+        if (!IsCurrentTitlebarWindow(window)) return false;
+        if (target != TitlebarTarget.Unknown) return target == TitlebarTarget.Background;
+        if (currentCatalog is not { } catalog || MacCompatibility.IsWindowsCatalog(catalog) ||
+            titlebarBand is not { } band || band.Window != window || Position(point, false) is not { } pos) return false;
+        // Text and resize cursors have a central hotspot. Do not take the
+        // gesture from a field while the Mac is reporting that shape here.
+        if (displayedRemoteCursor is { } cursor && cursor.HotspotX >= cursor.Width * .28 &&
+            cursor.HotspotY >= cursor.Height * .28 && titlebarPointer is { Inside: true, X: { } x, Y: { } y } &&
+            Math.Abs(pos.X - x) * band.Width < 3 && Math.Abs(pos.Y - y) * band.Height < 3) return false;
+        return band.ClearAt(pos);
+    }
+
+    // A remote gesture stays remote. A pending local drag can still yield
+    // to a precise hit on the original press before crossing the drag threshold.
     internal bool PressStreamPointer(string button, Point point, uint pointerId, bool mouse, ulong modifiers, Func<bool> capture)
     {
         var target = button == "left" && mouse ? TitlebarTargetAt(point) : TitlebarTarget.Unknown;
-        if (target == TitlebarTarget.Background && modifiers == 0 && heldButtons.Count == 0 && titlebarPress is null &&
-            titlebarPointer?.WindowID is { } window && capture())
+        if (button == "left" && mouse && modifiers == 0 && heldButtons.Count == 0 && titlebarPress is null &&
+            sources.SelectedItem is SourceRow { Source.Kind: SourceKind.Window } row &&
+            IsLocalTitlebarDrag(row.Source.Id, point, target) && capture())
         {
-            titlebarPress = (pointerId, window, point);
+            titlebarPress = (pointerId, row.Source.Id, point);
             return true;
         }
         if (!Pointer(button + "Down", point, false)) return false;
@@ -84,7 +103,9 @@ internal sealed partial class ViewerWindow
             if (Math.Abs(point.X - press.Start.X) < 4 && Math.Abs(point.Y - press.Start.Y) < 4) return StreamDrag.Pending;
             titlebarPress = null;
             var target = TitlebarTargetAt(press.Start);
-            if (target == TitlebarTarget.Background) return StreamDrag.MoveWindow;
+            // Old cursor reports can expire while the user holds the button.
+            // Missing metadata must not start a drag on the remote Mac.
+            if (target is TitlebarTarget.Background or TitlebarTarget.Unknown) return StreamDrag.MoveWindow;
             if (!Pointer("leftDown", press.Start, false)) return StreamDrag.Canceled;
             selectingTitlebarText = target == TitlebarTarget.Text;
             heldButtons.Add("left");
@@ -107,7 +128,7 @@ internal sealed partial class ViewerWindow
         {
             titlebarPress = null;
             if (IsCurrentTitlebarWindow(press.Window) && Pointer("leftDown", press.Start, false))
-                Pointer("leftUp", point, false, true);
+                Pointer("leftUp", press.Start, false, true);
             return true;
         }
         if (!heldButtons.Remove(button)) return false;

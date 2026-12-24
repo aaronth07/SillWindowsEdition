@@ -1,5 +1,7 @@
 <Solution>
+  <Project Path="src/Sill.Display/Sill.Display.csproj" />
   <Project Path="src/Sill.Windows/Sill.Windows.csproj" />
+  <Project Path="tests/Sill.Display.Tests/Sill.Display.Tests.csproj" />
   <Project Path="tests/Sill.Windows.Tests/Sill.Windows.Tests.csproj" />
   <Project Path="tests/Sill.Windows.UiTests/Sill.Windows.UiTests.csproj" />
 </Solution>

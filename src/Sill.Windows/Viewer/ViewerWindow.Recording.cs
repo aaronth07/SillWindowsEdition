@@ -65,7 +65,7 @@ internal sealed partial class ViewerWindow
         recordingFolderLabel.Style = recordingStatus.Style = (Style)Application.Current.Resources["ViewerSecondaryText"];
         AutomationProperties.SetLiveSetting(recordingStatus, AutomationLiveSetting.Polite);
         SetRecordingFolder(null);
-        panel.Children.Add(SettingsControls.SwitchRow(recordingSound));
+        panel.Children.Add(SettingsControls.SwitchRow(recordingSound, "Save the host’s audio in the recording when the stream includes sound."));
         panel.Children.Add(recordingFolderLabel);
         panel.Children.Add(recordingFolderButton);
         panel.Children.Add(recordingAction);

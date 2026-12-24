@@ -48,7 +48,7 @@ internal sealed partial class ViewerWindow : Window
     private readonly TextBlock emptyDetail = new() { Text = "Your remote picture will appear here.", FontSize = 14, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap };
     private readonly StackPanel empty = new() { Spacing = 8, MaxWidth = 390, Margin = new Thickness(24), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false };
     private readonly RemoteViewport stage = new() { IsTabStop = true, HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch };
-    private readonly HashSet<ushort> heldKeys = [];
+    private readonly ViewerKeyboard keyboard = new();
     private readonly HashSet<string> heldButtons = [];
     private CancellationTokenSource? session;
     private Channel<WireMessage>? outbound;
@@ -70,11 +70,18 @@ internal sealed partial class ViewerWindow : Window
             previous.Dispose();
         }
     }
+
+    private void ReceiveCatalog(RemoteCatalog catalog)
+    {
+        previewRevocation.Observe(catalog);
+        Interlocked.Exchange(ref latestCatalog, catalog);
+        ClipboardHostStateChanged(catalog);
+    }
     private int pictureResetPending;
     private RemoteCatalog? latestCatalog;
     private bool updatingSources, locked, presenting, closing, allowClose, windowClosed;
     private long nextMove, presentationGeneration;
-    private int imageWidth, imageHeight, displayCount = 1;
+    private int imageWidth, imageHeight;
     private Point lastPointer;
     private char highSurrogate;
 
@@ -85,6 +92,7 @@ internal sealed partial class ViewerWindow : Window
         this.pairDevice = pairDevice;
         this.localServiceName = localServiceName;
         this.appPreferences = appPreferences ?? new();
+        computerPreviews = new(stateDirectory, client.PairedDevices);
         Title = "Sill Viewer for Windows";
         WindowChrome.SetInitialSize(this, 1120, 780);
         if (AppWindow.Presenter is OverlappedPresenter presenter)
@@ -146,11 +154,13 @@ internal sealed partial class ViewerWindow : Window
         {
             if (args.WindowActivationState == WindowActivationState.Deactivated)
             {
+                seamlessDragStart = null;
                 ClipboardWindowDeactivated();
                 ReleaseInput();
                 return;
             }
             if (!watchingContrast && nativeCaption.IsLoaded) ApplyCaptionColors();
+            if (!isFullScreen && !windowClosed) WindowChrome.ApplyBorder(WindowHandle);
             ClipboardWindowActivated();
             if (catalogReceived) ScheduleViewport();
         };
@@ -274,6 +284,7 @@ internal sealed partial class ViewerWindow : Window
                 await Task.Run(() => client.PairAsync(endpoint, endpointPort, entered, lifetime.Token));
             }
             code.Password = "";
+            previewDevice = client.PairedDevice(endpoint, endpointPort);
             var queue = Channel.CreateBounded<WireMessage>(new BoundedChannelOptions(64) { SingleReader = true });
             outbound = queue;
             await using var exchange = new ViewerFileSession(Files.FileDestination.Downloads(), queue.Writer.WriteAsync,
@@ -334,8 +345,7 @@ internal sealed partial class ViewerWindow : Window
                         if (value.ResumeAfterReconnect(previous) is { } target)
                             queue.Writer.TryWrite(ViewerCommands.SelectSource(target));
                     }
-                    Interlocked.Exchange(ref latestCatalog, value);
-                    ClipboardHostStateChanged(value);
+                    ReceiveCatalog(value);
                 },
                 ReceiveVideoFrame, lifetime.Token, CreateCallbacks(),
                 null, ClearPendingVideo, hdrReady, enabled => DispatcherQueue.TryEnqueue(() =>
@@ -379,6 +389,7 @@ internal sealed partial class ViewerWindow : Window
             lock (recordingNoticeLock) { recordingNoticeActive = false; recordingNoticeSent = false; pendingRecordingNotices.Clear(); }
             UpdateRecordingControls();
             StopViewerRendering();
+            FinishComputerPreview();
             session = null;
             StopClipboardService();
             outbound?.Writer.TryComplete();
@@ -420,7 +431,7 @@ internal sealed partial class ViewerWindow : Window
         try
         {
             if (!TryReadPort(out int number)) throw new ArgumentException("Enter a whole-number port from 1 to 65535.");
-            client.Forget(address.Text, number);
+            RemoveComputer(address.Text, number);
             UpdateConnectionForm();
             status.Text = "Pairing removed for this address.";
         }
@@ -496,6 +507,7 @@ internal sealed partial class ViewerWindow : Window
     private async void PresentLatestFrame()
     {
         if (windowClosed) return;
+        ApplyComputerPreviewRevocation();
         if (Interlocked.Exchange(ref latestCatalog, null) is { } catalog) UpdateCatalog(catalog);
         else if (sourceRequest is { } waiting && Environment.TickCount64 >= waiting.Deadline && currentCatalog is { } last)
             UpdateCatalog(last);
@@ -597,6 +609,7 @@ internal sealed partial class ViewerWindow : Window
             }
             ObserveFrameColors(frame);
             if (bitmapOutput) DrawScaledSdr();
+            UpdateComputerPreview(frame);
         }
         catch (Exception error) when (error is ArgumentException or InvalidOperationException or System.Runtime.InteropServices.COMException or IOException)
         {
@@ -625,10 +638,11 @@ internal sealed partial class ViewerWindow : Window
         if (currentCatalog?.Pencil != catalog.Pencil) ReleasePenInput();
         currentCatalog = catalog;
         RefreshRecordingNotice(catalog);
-        if (catalog.EffectiveMacFeatures is { TitlebarHitTest: false }) { titlebarPointer = null; titlebarPress = null; }
+        if (catalog.EffectiveMacFeatures is { TitlebarHitTest: false }) titlebarPointer = null;
         if (compatibilityChanged) refreshCompatibilityControls?.Invoke();
         if (nowLocked && !locked) { ReleaseInput(); RestoreRegularView(); if (isFullScreen) ToggleFullScreen(); }
         locked = nowLocked;
+        if (nowLocked) computerPreviews.Remove(previewDevice);
         UpdatePrivacyControls(catalog);
         ConfigureClipboardService();
         bool paused = locked && MacCompatibility.IsWindowsCatalog(catalog);
@@ -669,7 +683,6 @@ internal sealed partial class ViewerWindow : Window
                 if (!sourceRows.SequenceEqual(rows)) sources.ItemsSource = sourceRows = rows;
                 sources.SelectedIndex = rows.FindIndex(row => row.Source == selected);
             }
-            displayCount = catalog.DesktopDisplays ?? 1;
             sources.IsEnabled = !locked;
         }
         finally { updatingSources = false; }
@@ -718,6 +731,10 @@ internal sealed partial class ViewerWindow : Window
 
     private void ResetPicture(bool clearPending = true)
     {
+        titlebarBand = null;
+        latestPreview = null;
+        nextPreviewAt = 0;
+        StopFullScreenTransition();
         ReleasePenInput();
         awaitingFramePresentation = false;
         ClearScaledPicture();
@@ -748,7 +765,7 @@ internal sealed partial class ViewerWindow : Window
         sourceRows = [];
         sourceRequest = null;
         sources.IsEnabled = false;
-        heldKeys.Clear(); heldButtons.Clear(); highSurrogate = '\0'; locked = false;
+        keyboard.Clear(); heldButtons.Clear(); highSurrogate = '\0'; locked = false;
         ResetSessionControls();
         ShowEmpty("No stream", "Choose a host to view its apps and desktop.");
     }
@@ -774,7 +791,6 @@ internal sealed partial class ViewerWindow : Window
                 { args.Handled = true; await BeginWindowsFileDragAsync(pointer); return; }
                 else if (!press.AcrossEdge) { args.Handled = true; return; }
             }
-            if (args.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Mouse) pointerInsideStage = true;
             UpdateRemoteCursorPosition();
             var drag = MoveStreamPointer(args.Pointer.PointerId, lastPointer, args.GetCurrentPoint(stage).Properties.IsLeftButtonPressed);
             if (drag != StreamDrag.Remote)
@@ -836,11 +852,11 @@ internal sealed partial class ViewerWindow : Window
         {
             if (args.Key == VirtualKey.F6 && KeyDown(VirtualKey.Control)) { ReleaseInput(); address.Focus(FocusState.Keyboard); args.Handled = true; return; }
             if (HidUsage(args.Key, false) is not { } usage || !CanControl) return;
-            heldKeys.Add(usage); SendKey(usage, true, Modifiers()); args.Handled = true;
+            args.Handled = ProcessHardwareKey(usage, true);
         };
         stage.KeyUp += (_, args) =>
         {
-            if (HidUsage(args.Key, true) is { } usage && heldKeys.Remove(usage)) { SendKey(usage, false, Modifiers()); args.Handled = true; }
+            if (HidUsage(args.Key, true) is { } usage && ProcessHardwareKey(usage, false)) args.Handled = true;
         };
     }
 
@@ -851,13 +867,17 @@ internal sealed partial class ViewerWindow : Window
         finderPress = null;
         titlebarPress = null;
         selectingTitlebarText = false;
-        foreach (var usage in heldKeys) SendKey(usage, false, 0);
+        keyboard.Release(SendKey);
         foreach (var button in heldButtons) Pointer(button + "Up", lastPointer, false, true);
-        heldKeys.Clear(); heldButtons.Clear(); highSurrogate = '\0';
+        heldButtons.Clear(); highSurrogate = '\0';
     }
+    private bool WindowsHost => currentCatalog is { } host && MacCompatibility.IsWindowsCatalog(host);
+    private bool ProcessHardwareKey(ushort usage, bool down) => keyboard.Process(usage, down, Modifiers(), WindowsHost,
+        ctrlCommand.IsOn, ctrlWordDelete.IsOn, SendKey);
     private void SendKey(ushort usage, bool down, ulong modifiers) => Send(MessageKind.Input, new { key = new { hidUsage = usage, down, modifiers } });
     private static bool KeyDown(VirtualKey key) => (InputKeyboardSource.GetKeyStateForCurrentThread(key) & CoreVirtualKeyStates.Down) != 0;
-    private static ulong Modifiers() => (KeyDown(VirtualKey.Shift) ? 0x20000ul : 0) | (KeyDown(VirtualKey.Control) ? 0x100000ul : 0) | (KeyDown(VirtualKey.Menu) ? 0x80000ul : 0);
+    private static ulong Modifiers() => (KeyDown(VirtualKey.Shift) ? ViewerKeyboard.Shift : 0) |
+        (KeyDown(VirtualKey.Control) ? ViewerKeyboard.Control : 0) | (KeyDown(VirtualKey.Menu) ? ViewerKeyboard.Option : 0);
     private static ushort? HidUsage(VirtualKey key, bool includeLetter)
     {
         if (includeLetter || KeyDown(VirtualKey.Control) || KeyDown(VirtualKey.Menu))
@@ -869,8 +889,8 @@ internal sealed partial class ViewerWindow : Window
         }
         if (key is VirtualKey.Shift or VirtualKey.LeftShift) return 225;
         if (key == VirtualKey.RightShift) return 229;
-        if (key is VirtualKey.Control or VirtualKey.LeftControl) return 227;
-        if (key == VirtualKey.RightControl) return 231;
+        if (key is VirtualKey.Control or VirtualKey.LeftControl) return 224;
+        if (key == VirtualKey.RightControl) return 228;
         if (key is VirtualKey.Menu or VirtualKey.LeftMenu) return 226;
         if (key == VirtualKey.RightMenu) return 230;
         if (includeLetter || KeyDown(VirtualKey.Control) || KeyDown(VirtualKey.Menu))

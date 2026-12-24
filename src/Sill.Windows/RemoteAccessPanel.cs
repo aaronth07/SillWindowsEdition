@@ -15,11 +15,17 @@ internal sealed class RemoteAccessPanel
         var address = new TextBox { Header = "VPN host name or remote IP address", Text = saved.Address, MaxLength = 253 };
         var port = new TextBox { Header = "External port (optional)", Text = saved.Port?.ToString() ?? "", MaxLength = 5 };
         var kind = SettingsControls.Choices("Address type", "VPN", "Internet");
+        SettingsControls.Describe(address, "Use the name or address a paired device can reach from outside this network.");
+        SettingsControls.Describe(port, "Leave blank when the remote address uses the same port as this PC.");
+        SettingsControls.Describe(kind, "Tell paired devices whether this address is on a private VPN or the public internet.");
         kind.SelectedIndex = saved.Kind == "internet" ? 1 : 0;
         var save = new Button { Content = "Save remote access" };
         var status = new TextBlock { Text = preferences.Error ?? (saved.Enabled ? "Remote access is enabled for paired devices." : "Remote access stays off until you save."), TextWrapping = TextWrapping.Wrap };
         var body = new StackPanel { Spacing = 10 };
-        foreach (var item in new UIElement[] { SettingsControls.SwitchRow(enabled), SettingsControls.SwitchRow(internet), address, port, kind, new TextBlock
+        foreach (var item in new UIElement[] {
+            SettingsControls.SwitchRow(enabled, "Allow previously paired devices to reach this host from another network."),
+            SettingsControls.SwitchRow(internet, "Accept paired connections from public addresses. Sill leaves your router and firewall settings unchanged."),
+            address, port, kind, new TextBlock
         {
             Text = "Pair on your local network first. Use an address reachable through your VPN or router. Sill authenticates paired devices and leaves router and firewall settings unchanged.",
             Style = (Style)Application.Current.Resources["ViewerSecondaryText"],

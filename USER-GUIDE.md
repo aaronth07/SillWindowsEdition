@@ -1,4 +1,4 @@
-# Sill for Windows 1.0.0
+# Sill for Windows 1.1.0
 
 Sill lets you use a remote app or desktop on Windows 11. The **host** shares a window or display. The **viewer** shows it and sends your input. One PC can do both.
 
@@ -8,13 +8,13 @@ Sill lets you use a remote app or desktop on Windows 11. The **host** shares a w
 
 Extract the entire Windows x64 ZIP. Keep `Sill.Windows.exe`, `fdk-aac.dll` and the other files together. Open **Sill.Windows.exe**. The portable build is unsigned. It includes .NET and the Windows App SDK.
 
-To check the download, open PowerShell in the download folder. Run `Get-FileHash .\Sill-Windows-1.0.0-win-x64.zip -Algorithm SHA256` and compare the result with the `.sha256` file on the release page.
+For a release ZIP, run `Get-FileHash` on the downloaded file in PowerShell and compare its SHA-256 value with the checksum provided with that release.
 
 If needed, Sill downloads and verifies the [Microsoft Visual C++ x64 runtime](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) and [FFmpeg Essentials](https://www.gyan.dev/ffmpeg/builds/). Windows may ask you to approve the Microsoft installer. If the download fails, select **Retry download** or **Use an existing copy of FFmpeg**.
 
 For offline setup, install the Microsoft runtime in advance and place `ffmpeg.exe` in `ffmpeg\bin` beside the Sill executable. Sill also checks PATH. Use a numbered FFmpeg release, version 7.1 or later, with libx265, lavfi, HEVC decoding and BGRA output. A development build without a version number can fail the version check.
 
-To update, choose **Quit Sill** from the tray and extract the new release to a separate folder. Sill keeps preferences and pairings in the current user's local application data. If the old copy starts at sign-in, turn that option off in the old copy before enabling it in the new one.
+To update, choose **Quit Sill** from the tray and extract the new release to a separate folder. Sill keeps preferences and pairings in the current user's local application data. In **App settings**, use **Launch at sign-in** for this copy. If another copy is registered, choose **Use this copy** to replace it. Windows startup settings or policy can block registration.
 
 ## Connect
 
@@ -24,6 +24,10 @@ To update, choose **Quit Sill** from the tray and extract the new release to a s
 2. In the Windows viewer, select the host under **Your computers**. If it is missing, choose **Connect manually** and enter the host address. Use **Connection options** for a custom port.
 3. Enter the host's code and select **Connect**. Next time, select the paired computer to reconnect.
 4. Choose a window from the list or its preview. **Open an app** searches installed apps. **Show desktop** switches to the host display. Use the display button again to cycle through monitors. On Windows hosts, right-click it to choose a display.
+
+Use the list or card control under **Your computers** to change the layout. Cards can show a recent paired session. Previews are encrypted on this PC and expire after 24 hours. Right-click a paired computer to connect or forget its pairing and preview.
+
+In the viewer, the button to the left of the window list shows or hides previews. Choose **Host menus** next to Disconnect to browse the remote app’s menus. The three dots beside the selected source open **Window actions** or **Desktop actions**. **Stop viewing** leaves the host connected. **Close window on host** closes the remote window.
 
 If the host locks or switches users, the viewer clears the picture and pauses input. Return to the sharing account and unlock the host to resume. If the connection ends, use **Reconnect** or **Connect**.
 
@@ -51,7 +55,7 @@ Select a window, then choose **Seamless app** on the bottom bar or press **Ctrl+
 | --- | --- |
 | Return to the regular viewer | Press **Ctrl+F6** or choose **Return to viewer**. |
 | Switch windows | Open the three-dot menu or Sill icon. Under **Seamless window**, choose another window. The list appears when several windows are available. |
-| Move the viewer | Drag the menu button or the Windows title strip. Drag inside a Mac text field to select text. |
+| Move the viewer | Drag the menu button or the Windows title strip. Sill also estimates empty Mac title bar areas for dragging. A compatible Mac integration can provide more precise hit information. Text fields and controls may still be misclassified. |
 | Change the title bar | Set **Window controls** to **Floating**, **Match app**, **Glass** or **Acrylic**. **Show Sill icon** keeps the menu visible. |
 | Resize a Mac app | On the Mac, enable **Displays > Stream from a virtual display**, then drag an edge of the Windows viewer. The Mac app may enforce a minimum size. |
 | Change text size | Use **Aa** on the status bar or **Text size** in the seamless menu. The viewer requests a new window size from the host. |
@@ -65,20 +69,24 @@ Seamless mode keeps the upper left corner in view. A different window shape can 
 
 | Location | What it changes |
 | --- | --- |
-| **Viewer settings** on Home or the sliders in the viewer | Picture size, scaling filter, window controls, input, sound and recording. Turn off **Control host** to watch without sending input. |
+| **Viewer settings** on Home or the sliders at the bottom right of the viewer | Picture size, scaling filter, window controls, input, sound and recording. Use **Input and sound > Send keys** for remote shortcuts. Turn off **Control host** to watch without sending input. |
 | **Client settings** on Home or the gear in the viewer | Requests for quality, resolution, frame rate and HDR. Host limits appear below the requests. **Shared stream** changes can affect everyone watching. Codec and audio format changes apply on the next connection. |
 | **Host settings > Streaming** on the sharing PC | Encoder preferences and limits. **Current stream** identifies the active encoder and format. |
 | **App settings** on Home or under **Client settings** | Startup, close to tray, appearance and this PC's playback hardware. |
 
 Automatic frame rate follows the viewer display up to 120 fps. Remote routes and Windows energy saver limit the automatic request to 60 fps. The host sets the final rate. Check **Viewer settings > Picture > Current playback** for the decoder, frame rates and round-trip time. A still window can produce few frames. If video stalls on one GPU, turn off hardware decoding under **App settings > Playback**, then reconnect.
 
-**Appearance** controls the background, tint opacity, banner, cards, menus, accent buttons and text. The default font is Segoe UI Variable Small. Windows can replace Mica and acrylic with a solid background when the window loses focus or transparency is disabled.
+**Appearance** controls the background, tint opacity, banner, cards, menus, accent buttons and text. Choose an installed font or enter its family name. The default font is Segoe UI Variable Small. Windows can replace Mica and acrylic with a solid background when the window loses focus or transparency is disabled.
 
 ### Input and clipboard
 
-Click inside the picture to send keyboard input. Use the menu button next to **Disconnect** for host menus, window commands and gestures. Touch supports one-finger taps and drags, two-finger scrolling and supported three- or four-finger gestures. Windows can reserve system gestures. **Viewer settings > Input and sound > Pen pressure and tilt** is optional for each paired host. Without pen support, the viewer sends ordinary pointer input.
+Click inside the picture to send keyboard input. The viewer displays the host cursor when available. Use the menu button next to **Disconnect** for host menus, window commands and gestures. Touch supports one-finger taps and drags, two-finger scrolling and supported three- or four-finger gestures. Windows can reserve system gestures. **Viewer settings > Input and sound > Pen pressure and tilt** is optional for each paired host. Without pen support, the viewer sends ordinary pointer input.
 
-For automatic copy and paste, enable clipboard sharing on the host and **Clipboard > Share clipboard automatically** in the viewer. With the picture focused, **Ctrl+C** and **Ctrl+V** use the Mac copy and paste shortcuts. Text copied elsewhere in Windows can transfer when you return to Sill. Enable **Include images** on both devices for pictures. Use file transfer for files.
+For Mac hosts, **Viewer settings > Input and sound** has independent **Ctrl sends Command** and **Ctrl+Backspace deletes a word** settings. Both are on by default. The latter sends Option+Backspace regardless of the Ctrl setting. Alt sends Option. These options apply to Mac hosts.
+
+On a Windows host, **Host settings > Sharing > Input mode** selects mouse input or single touch for taps and drags. Right clicks and scrolling still use mouse input. In mouse mode, **Pointer speed** controls continuous remote movement. At 1.0× it follows the viewer directly.
+
+For automatic copy and paste, enable clipboard sharing on the host and **Clipboard > Share clipboard automatically** in the viewer. With the picture focused and the default Mac shortcut setting, **Ctrl+C** and **Ctrl+V** use the Mac copy and paste shortcuts. Text copied elsewhere in Windows can transfer when you return to Sill. Enable **Include images** on both devices for pictures. Use file transfer for files.
 
 ### Sound
 
@@ -120,13 +128,23 @@ Moving an HLG stream to an SDR display enables tone mapping. Repeated HDR decodi
 
 ### Windows virtual displays (experimental)
 
-Normal window and desktop sharing work without a driver. The extra display options require a compatible [SudoVDA](https://github.com/SudoMaker/SudoVDA) 0.2.1 installation. Under **Host settings > Displays**, choose **Offer a virtual desktop** for a separate desktop or **Move the shared app to a virtual display** for app resizing.
+You can share existing apps and screens without a driver. To add a temporary screen, end active sharing and open **Host settings > Displays**.
 
-The host requests one temporary output, normally up to 1920 pixels on its long edge and 60 Hz. **Allow high resolution and up to 120 Hz** applies the next time Sill creates the display. Sill places it to the right of the physical displays and keeps the primary display. Resizing an app uses the existing output. Sill requests removal when the last viewer disconnects. Windows may animate the change. For a blank picture, check **Host settings > Displays** and select another source.
+1. Choose **Set up virtual display**. Sill downloads and verifies the signed [VirtualDrivers package](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/26.12.3). Windows asks for administrator approval to install the driver and Sill display service.
+2. Enable **Offer a virtual desktop** to list the screen in the viewer. Enable **Move the shared app to a virtual display** to resize an app away from the main screen.
+3. Connect the viewer. The temporary screen stays connected across app switches and resizing. Sill restores the shared window and removes the screen after the last viewer leaves.
+
+If you already use [SudoVDA](https://github.com/SudoMaker/SudoVDA) 0.2.1, Sill can use it directly. **Set up Sill display service** switches to the managed driver while leaving SudoVDA installed. To remove the Sill service and its own driver package, end sharing and choose **Remove display support**. Windows can require a restart if another program is using the driver.
+
+Sill keeps the existing primary screen and places the temporary screen to the right when space allows. Windows can animate attachment and removal. The pointer can cross a shared edge. **Require a gap between displays** cancels the virtual display if Windows joins the screens. Leave this off on systems that require adjacent displays.
+
+The default is up to 1080p at 60 Hz. **Allow high resolution and up to 120 Hz** applies to the next session. The display keeps its mode while the shared app resizes. If a screen is unavailable, check the message in **Host settings > Displays** and select an existing screen.
 
 ### Verification limits
 
-Windows tests covered encrypted loopback sessions, generated app windows, HDR capture and compositor readback, software fallback and simulated monitor changes. Upstream checks covered source and wire compatibility. Live Apple playback, Mac HDR, physical panel brightness, signed-driver display changes and remote networks were not verified for this release.
+Windows checks covered encrypted local sessions, keyboard mapping, file transfers, video decoding, HDR transitions and recovery. On Windows 11, the managed driver installed and removed successfully. A generated app changed size on a temporary 1080p display. Both window and desktop capture showed new frames. The original display kept its position and resolution.
+
+The tested layout required a shared edge. Headless startup, live Apple playback and input, physical HDR brightness and network performance outside the local test environment remain unverified.
 
 See [LICENSE](LICENSE) and [NOTICE](NOTICE) for licensing and attribution.
 

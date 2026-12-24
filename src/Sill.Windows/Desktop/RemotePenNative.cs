@@ -5,18 +5,18 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Sill.Windows.Desktop;
 
-/// <summary>Owns a Windows PT_PEN injection device. Creation never injects a pointer.</summary>
-internal sealed class WindowsRemotePenSink : IRemotePenSink
+/// <summary>One Windows synthetic pointer. Creation never injects a pointer.</summary>
+internal abstract class SyntheticPointerDevice<T> : IDisposable where T : struct
 {
-    private readonly IPenNativeApi api;
-    private SyntheticPenHandle? device;
+    private readonly ISyntheticPointerApi api;
+    private SyntheticPointerHandle? device;
     private Rectangle? activeScreen;
     private bool disposed;
     internal int LastError { get; private set; }
 
-    internal WindowsRemotePenSink(IPenNativeApi? api = null)
+    protected SyntheticPointerDevice(ISyntheticPointerApi api)
     {
-        this.api = api ?? new WindowsPenNativeApi();
+        this.api = api;
         CreateDevice();
     }
 
@@ -29,18 +29,20 @@ internal sealed class WindowsRemotePenSink : IRemotePenSink
 
     public bool IsSupported => !disposed && device is { IsInvalid: false, IsClosed: false };
 
-    public bool Inject(RemotePenEvent sample)
+    protected abstract PointerNative.PointerTypeInfo Packet(T sample, Point origin);
+
+    protected bool Send(T sample, Point position)
     {
         if (!IsSupported) return false;
         if (!api.TryGetVirtualScreen(out var screen) || activeScreen is { } previous && previous != screen ||
-            sample.Position.X < screen.Left || sample.Position.Y < screen.Top ||
-            sample.Position.X >= (long)screen.Left + screen.Width || sample.Position.Y >= (long)screen.Top + screen.Height)
+            position.X < screen.Left || position.Y < screen.Top ||
+            position.X >= (long)screen.Left + screen.Width || position.Y >= (long)screen.Top + screen.Height)
         {
             LastError = 87; // ERROR_INVALID_PARAMETER
             device!.Dispose();
             return false;
         }
-        var native = CreateNative(sample, screen.Location);
+        var native = Packet(sample, screen.Location);
         // Use Windows timestamps. A device's elapsed stroke clock cannot be used directly as
         // a system timestamp, and batched samples can arrive after that clock's original time.
         for (int attempt = 0; attempt < 4; attempt++)
@@ -51,15 +53,31 @@ internal sealed class WindowsRemotePenSink : IRemotePenSink
             long start = Stopwatch.GetTimestamp();
             while (Stopwatch.GetElapsedTime(start).TotalMilliseconds < .15) Thread.SpinWait(32);
         }
-        // An invalid injection sequence must never leave a device with a held tip. Retire the
-        // device after failure; Reset can prepare a fresh device for the next stroke.
+        // Retire a failed device to ensure Windows never retains a contact.
         device!.Dispose();
         return false;
     }
 
+    public void Reset()
+    {
+        device?.Dispose();
+        device = null;
+        activeScreen = null;
+        if (!disposed) CreateDevice();
+    }
+
+    public void Dispose() { disposed = true; device?.Dispose(); }
+}
+
+internal sealed class WindowsRemotePenSink(ISyntheticPointerApi? api = null)
+    : SyntheticPointerDevice<RemotePenEvent>(api ?? new WindowsPointerApi(PointerNative.Pen)), IRemotePenSink
+{
+    public bool Inject(RemotePenEvent sample) => Send(sample, sample.Position);
+    protected override PointerNative.PointerTypeInfo Packet(RemotePenEvent sample, Point origin) => CreateNative(sample, origin);
+
     // Source guards use global desktop coordinates. The synthetic injection API instead takes
     // pixels relative to the virtual screen's top-left, which can precede the primary monitor.
-    internal static PenNative.PointerTypeInfo CreateNative(RemotePenEvent sample, Point virtualOrigin = default) => new()
+    internal static PointerNative.PointerTypeInfo CreateNative(RemotePenEvent sample, Point virtualOrigin = default) => new()
     {
         Type = 3,
         Data = new()
@@ -77,38 +95,29 @@ internal sealed class WindowsRemotePenSink : IRemotePenSink
         }
     };
 
-    public void Reset()
-    {
-        device?.Dispose();
-        device = null;
-        activeScreen = null;
-        if (!disposed) CreateDevice();
-    }
-
-    public void Dispose() { disposed = true; device?.Dispose(); }
 }
 
-internal sealed class SyntheticPenHandle : SafeHandleZeroOrMinusOneIsInvalid
+internal sealed class SyntheticPointerHandle : SafeHandleZeroOrMinusOneIsInvalid
 {
-    private readonly IPenNativeApi api;
-    internal SyntheticPenHandle(nint value, IPenNativeApi api) : base(true) { this.api = api; SetHandle(value); }
+    private readonly ISyntheticPointerApi api;
+    internal SyntheticPointerHandle(nint value, ISyntheticPointerApi api) : base(true) { this.api = api; SetHandle(value); }
     protected override bool ReleaseHandle() { api.Destroy(handle); return true; }
 }
 
-internal interface IPenNativeApi
+internal interface ISyntheticPointerApi
 {
     nint Create(out int error);
     bool TryGetVirtualScreen(out Rectangle bounds);
-    bool Inject(SyntheticPenHandle device, in PenNative.PointerTypeInfo sample, out int error);
+    bool Inject(SyntheticPointerHandle device, in PointerNative.PointerTypeInfo sample, out int error);
     void Destroy(nint device);
 }
 
-internal sealed class WindowsPenNativeApi : IPenNativeApi
+internal sealed class WindowsPointerApi(uint type) : ISyntheticPointerApi
 {
     public bool TryGetVirtualScreen(out Rectangle bounds)
     {
-        bounds = new(PenNative.GetSystemMetrics(76), PenNative.GetSystemMetrics(77),
-            PenNative.GetSystemMetrics(78), PenNative.GetSystemMetrics(79));
+        bounds = new(PointerNative.GetSystemMetrics(76), PointerNative.GetSystemMetrics(77),
+            PointerNative.GetSystemMetrics(78), PointerNative.GetSystemMetrics(79));
         return bounds.Width > 0 && bounds.Height > 0;
     }
 
@@ -118,9 +127,8 @@ internal sealed class WindowsPenNativeApi : IPenNativeApi
         if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 17763)) return 0;
         try
         {
-            // PT_PEN supports one simultaneous pointer. Feedback is disabled because the
-            // receiving application renders the pen itself.
-            nint handle = PenNative.CreateSyntheticPointerDevice(3, 1, 3);
+            // The Sill input stream describes a single pointer. Suppress system feedback.
+            nint handle = PointerNative.CreateSyntheticPointerDevice(type, 1, 3);
             error = handle == 0 ? Marshal.GetLastWin32Error() : 0;
             return handle;
         }
@@ -130,11 +138,11 @@ internal sealed class WindowsPenNativeApi : IPenNativeApi
         }
     }
 
-    public bool Inject(SyntheticPenHandle device, in PenNative.PointerTypeInfo sample, out int error)
+    public bool Inject(SyntheticPointerHandle device, in PointerNative.PointerTypeInfo sample, out int error)
     {
         try
         {
-            bool result = PenNative.InjectSyntheticPointerInput(device, in sample, 1);
+            bool result = PointerNative.InjectSyntheticPointerInput(device, in sample, 1);
             error = result ? 0 : Marshal.GetLastWin32Error();
             return result;
         }
@@ -145,11 +153,12 @@ internal sealed class WindowsPenNativeApi : IPenNativeApi
         }
     }
 
-    public void Destroy(nint device) => PenNative.DestroySyntheticPointerDevice(device);
+    public void Destroy(nint device) => PointerNative.DestroySyntheticPointerDevice(device);
 }
 
-internal static class PenNative
+internal static class PointerNative
 {
+    internal const uint Touch = 2, Pen = 3;
     // Keep the full native union, including POINTER_TOUCH_INFO, even for PT_PEN. Its larger
     // size determines POINTER_TYPE_INFO's ABI and must not be replaced with a pen-only union.
     [StructLayout(LayoutKind.Sequential)]
@@ -191,7 +200,7 @@ internal static class PenNative
     internal static extern nint CreateSyntheticPointerDevice(uint type, uint maxCount, uint mode);
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    internal static extern bool InjectSyntheticPointerInput(SyntheticPenHandle device, in PointerTypeInfo pointerInfo, uint count);
+    internal static extern bool InjectSyntheticPointerInput(SyntheticPointerHandle device, in PointerTypeInfo pointerInfo, uint count);
     [DllImport("user32.dll")]
     internal static extern void DestroySyntheticPointerDevice(nint device);
     [DllImport("user32.dll")]

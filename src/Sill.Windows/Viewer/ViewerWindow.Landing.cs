@@ -29,7 +29,8 @@ internal sealed partial class ViewerWindow
 
     private ScrollViewer BuildLanding(bool discoveryEnabled)
     {
-        hostPicker = new ViewerHostPicker(() => client.KnownHosts, SelectHost, discoveryEnabled, localServiceName, appPreferences);
+        hostPicker = new ViewerHostPicker(() => client.KnownHosts, SelectHost, discoveryEnabled, localServiceName,
+            appPreferences, ComputerMenu, computerPreviews, CurrentComputerPreview);
         var logo = StreamArtwork(60);
         var copy = new StackPanel { Spacing = 5, VerticalAlignment = VerticalAlignment.Center };
         var heading = landingBannerHeading = new TextBlock { Text = "Your computers", FontSize = 31, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
@@ -51,9 +52,12 @@ internal sealed partial class ViewerWindow
             logo.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
             banner.ColumnSpacing = compact ? 0 : 16;
         };
-        landingBanner = new Border { CornerRadius = new CornerRadius(17), Background = AppAppearance.BannerGradient(), Child = banner };
-        var hero = landingBannerMaterial = new Border { CornerRadius = new CornerRadius(17), Child = landingBanner };
+        landingBanner = new Border { Background = AppAppearance.BannerGradient(), Child = banner };
+        AutomationProperties.SetAutomationId(landingBanner, "ComputersBanner");
+        landingBannerMaterial = new Border();
+        var hero = AppAppearance.RoundSurface(new Grid { Children = { landingBannerMaterial, landingBanner } }, 17);
 
+        SettingsControls.Describe(port, "Use the port shown in the other computer’s Sill settings. The default is 7455.");
         manualFields.Children.Add(address);
         manualFields.Children.Add(new Expander { Header = "Connection options", Content = port,
             HorizontalAlignment = HorizontalAlignment.Stretch });
@@ -227,7 +231,7 @@ internal sealed partial class ViewerWindow
     {
         hostPicker.StopSearch();
         hostPicker.Visibility = manualConnection.Visibility = Visibility.Collapsed;
-        sharingActions.Visibility = landingBannerMaterial.Visibility = Visibility.Collapsed;
+        sharingActions.Visibility = landingBanner.Visibility = landingBannerMaterial.Visibility = Visibility.Collapsed;
         UpdateLandingSettingsButton();
         connectionActions.Visibility = backToComputers.Visibility = endpointSection.Visibility = Visibility.Visible;
         connectionPanel.ChangeView(null, 0, null, disableAnimation: true);
@@ -242,7 +246,7 @@ internal sealed partial class ViewerWindow
         connectionError.IsOpen = false;
         connectionActions.Visibility = backToComputers.Visibility = endpointSection.Visibility = Visibility.Collapsed;
         hostPicker.Visibility = manualConnection.Visibility = Visibility.Visible;
-        sharingActions.Visibility = landingBannerMaterial.Visibility = Visibility.Visible;
+        sharingActions.Visibility = landingBanner.Visibility = landingBannerMaterial.Visibility = Visibility.Visible;
         UpdateLandingSettingsButton();
         connectionPanel.ChangeView(null, 0, null, disableAnimation: true);
         if (refresh) hostPicker.StartDiscovery();
