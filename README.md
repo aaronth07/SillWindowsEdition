@@ -8,6 +8,10 @@ Use a Mac app alongside your Windows apps. Snap it to the edge of the screen, re
 
 The screenshots show the Windows app with a sample document and computer names. [Seamless app](docs/screenshots/seamless.png) hides the toolbars.
 
+_Disclaimer: this project is not affiliated with the official Sill repo in any way._
+
+_Disclaimer 2: Yes, this was build using AI, however, a lot of time and effort has been spent testing, fixing, and polishing to avoid the standard AI "slop" feel, just like official Sill._
+
 ## Get started
 
 Extract the entire ZIP, then open **Sill.Windows.exe**. The portable build is unsigned. It includes .NET and the Windows App SDK. If needed, Sill downloads and verifies FFmpeg and the Microsoft Visual C++ runtime on first launch. [Offline setup and troubleshooting](USER-GUIDE.md#installation)
