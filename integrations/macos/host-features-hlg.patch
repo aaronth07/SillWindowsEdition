@@ -1,0 +1,11 @@
+diff --git a/Sources/StreamProtocol/SillMacFeatures.swift b/Sources/StreamProtocol/SillMacFeatures.swift
+--- a/Sources/StreamProtocol/SillMacFeatures.swift
++++ b/Sources/StreamProtocol/SillMacFeatures.swift
+@@ -11,3 +11,6 @@
+     public static var advertised: [String] {
+-        implemented
++        #if SILL_EXPERIMENTAL_HDR && SILL_MAC_HLG_FEATURE
++        if HDRVideo.experimentalBuild { return implemented + ["hlg"] }
++        #endif
++        return implemented
+     }

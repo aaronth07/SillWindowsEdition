@@ -1,0 +1,2589 @@
+diff --git a/Packaging/Info.plist b/Packaging/Info.plist
+--- a/Packaging/Info.plist
++++ b/Packaging/Info.plist
+@@ -38,6 +38,8 @@
+ 	<string>Sill is free and open source.</string>
+ 	<key>NSLocalNetworkUsageDescription</key>
+ 	<string>Sill makes this Mac visible to your iPhone and iPad on the same network so they can stream its windows.</string>
++	<key>NSDownloadsFolderUsageDescription</key>
++	<string>Sill saves files received from paired devices in Downloads/Sill.</string>
+ 	<key>NSPrincipalClass</key>
+ 	<string>NSApplication</string>
+ 	<key>NSRemovableVolumesUsageDescription</key>
+diff --git a/Sources/SillHost/FileHub.swift b/Sources/SillHost/FileHub.swift
+new file mode 100644
+--- /dev/null
++++ b/Sources/SillHost/FileHub.swift
+@@ -0,0 +1,739 @@
++import Foundation
++import Network
++import CryptoKit
++import StreamProtocol
++
++/// Files between devices and this Mac (docs/files-plan.md §7), both ways, on a queue of its own.
++///
++/// From a device: every transfer a paired device offers this Mac. The server hands it kinds 34 and 49 from its
++/// network queue with the lock's reading at their arrival (`received`), never through the coordinator's
++/// `onMessage`, so no part costs the main actor a hop. Here each offer is answered by the rules (FilePolicy.answer,
++/// with LockPolicy's judgement of the lock at the reading it arrived at and the reading now), each accepted
++/// transfer kept in its ledger (FileReceiver), and every write, hash, mark and move done through FileStore.
++///
++/// To a device (docs/files-plan.md §5.4, §7.5): files the Mac's person chose for a device (Sill's menu), or the
++/// device's own pick (its Get Files, answered by the Mac's Open panel, `onPick`), offered only to a device whose
++/// hello says it takes files, paired, on an unlocked Mac with Share files with devices on (FilePolicy.macOffers,
++/// takesPick); each file read in parts here, hashed as it goes, and handed to the server one part at a time
++/// (`sendPart`), which holds it while the picture needs the link and says when it went (`room`); the sender's
++/// ledger (FileSender) keeps within the device's acknowledgement window (FileFlow.window: away, the person using
++/// the stream, the link behind).
++///
++/// A transfer either way stops at a lock, a cut-off, the device leaving, the Mac's switch going off and a quit, and
++/// what was partial is deleted then (and what a crash left, before the next transfer into the folder); what was
++/// kept stays. Logs carry counts and sizes, never a name (FilesCopy).
++///
++/// Threading: every decision, read, write and timer on `sill.files`. The main actor pushes what it knows
++/// (`update`: the switch, the folder, each session's name, pairing, hello and route) and starts and stops transfers
++/// (`send`, `pickEnded`, `stop`, `stopAll`); the callbacks (`onOffer`, `onPick`, `onPickClosed`, `onRunning`) come
++/// on `sill.files`, and their owners hop.
++final class FileHub: @unchecked Sendable {
++    /// What the main actor tells the hub, pushed at each change.
++    struct Context: Equatable {
++        /// Share files with devices, on a host with an identity (none at the CLI's plain door).
++        var share = false
++        /// This host gives files to a device that asks (`WindowList.files` 2: the Open panel, or a test host's
++        /// TEST ONLY choice): a pick is shown, else refused `off`.
++        var gives = false
++        /// Where kept files go.
++        var folder = FileStore.defaultDestination
++        /// That place in a device's words ("Downloads › Sill").
++        var place = FilesCopy.defaultPlace
++        /// Each connected session: its name for the log and Where from, whether its key is on the trust list now
++        /// (StreamCoordinator.sessionPaired), whether its hello takes files, and what its window reads.
++        var peers: [ObjectIdentifier: Peer] = [:]
++    }
++
++    struct Peer: Equatable {
++        var name: String
++        var paired: Bool
++        /// Its hello said `files` 1 or more (Hello.files): the Mac may offer it files.
++        var takesFiles = false
++        /// Through the remote door.
++        var away = false
++        /// The Mac's judgement of its link: behind or stalled (LinkJudge).
++        var linkBehind = false
++    }
++
++    /// One transfer on its way from a device.
++    private final class Incoming {
++        var receiver: FileReceiver
++        let connection: NWConnection
++        let store: FileStore
++        let device: String
++        let started: Double
++        var staging: FileStore.Staging?
++        var dragTarget: FinderFileDrag.Target?
++        var wantedDrop = false
++        var hashes: [String: String] = [:]
++
++        init(receiver: FileReceiver, connection: NWConnection, store: FileStore, device: String, started: Double) {
++            self.receiver = receiver; self.connection = connection; self.store = store; self.device = device; self.started = started
++        }
++    }
++
++    /// One transfer on its way to a device: the Mac's files, read in parts.
++    private final class Outgoing {
++        var sender: FileSender
++        let connection: NWConnection
++        let urls: [URL]
++        let files: [FileTransfer.File]
++        let device: String
++        let started: Double
++        /// A part was handed to the server and has not gone to the connection yet (`room` says when).
++        var awaitingRoom = false
++        var dragSource: FinderFileDrag.Source?
++        /// The file being read, its handle, and how far.
++        var reading: (index: Int, handle: FileHandle, at: UInt64)?
++        var hash = SHA256()
++
++        init(sender: FileSender, connection: NWConnection, urls: [URL], files: [FileTransfer.File], device: String, started: Double) {
++            self.sender = sender; self.connection = connection; self.urls = urls; self.files = files; self.device = device
++            self.started = started
++        }
++    }
++
++    /// A device's pick waiting for the Mac's Open panel (one at a time, for every device).
++    private struct Pick {
++        let connection: NWConnection
++        var id: ObjectIdentifier { ObjectIdentifier(connection) }
++        let transfer: UInt32
++        let at: Double
++    }
++
++    let queue = DispatchQueue(label: "sill.files", qos: .utility)
++    private let gate: LockGate
++    private let sendMessage: (FileTransfer, NWConnection) -> Void
++    private let sendPart: (Data, NWConnection) -> Void
++    private let lastInput: (NWConnection) -> Double?
++    private let selectedSource: () -> FinderFileDrag.Source?
++    private let dragPermissionLock = NSLock()
++    private var dragPeers = Set<ObjectIdentifier>()
++    private var dragCopies: [ObjectIdentifier: (transfer: UInt32, cancelled: Bool)] = [:]
++    private func copyAllowed(_ id: ObjectIdentifier, transfer: UInt32) -> Bool {
++        dragPermissionLock.lock(); defer { dragPermissionLock.unlock() }
++        return dragPeers.contains(id) && dragCopies[id]?.transfer == transfer && dragCopies[id]?.cancelled == false
++    }
++    private func dragAllowed(_ id: ObjectIdentifier) -> Bool {
++        dragPermissionLock.lock(); defer { dragPermissionLock.unlock() }
++        return dragPeers.contains(id)
++    }
++    private var context = Context()
++    private var store: FileStore
++    private var incoming: [ObjectIdentifier: Incoming] = [:]
++    private var outgoing: [ObjectIdentifier: Outgoing] = [:]
++    private var arrivals: [ObjectIdentifier: [Double]] = [:]
++    private var pick: Pick?
++    /// When each device's last pick ended (FilePolicy.pickSpacing).
++    private var pickClosed: [ObjectIdentifier: Double] = [:]
++    private var timer: DispatchSourceTimer?
++    /// The folders whose leftovers this launch has cleaned: each the first time a transfer is offered into
++    /// it, never at launch, so a Mac whose devices never send a file never has Sill look into its Downloads
++    /// (whether macOS asks about a folder Sill made at an earlier launch is not documented: the plan's §16).
++    private var cleaned = Set<URL>()
++    private lazy var refusals = RefusalSummary(queue: queue, categories: FileReason.allCases.map(\.rawValue),
++                                               format: FilesCopy.refusedLine)
++    /// TEST ONLY (SILL_TEST_FILES_LOG=1, a test host): each decision with its sizes, never a name or a byte.
++    private let testLog: Bool
++    /// TEST ONLY (SILL_TEST_FILES_FREE=<bytes>, a test host): the free space the rule reads.
++    private let testFree: UInt64?
++    /// A device's offer or pick: a person at it (DisplayWake). On `sill.files`.
++    var onOffer: ((ObjectIdentifier) -> Void)?
++    /// A device's pick to answer (the Open panel), with its transfer. On `sill.files`.
++    var onPick: ((ObjectIdentifier, UInt32) -> Void)?
++    /// The pick's panel must close: its time ran out, the device left, the Mac locked, the switch went off. On
++    /// `sill.files`.
++    var onPickClosed: ((ObjectIdentifier, UInt32) -> Void)?
++    /// How many transfers run now, either way, at each change. On `sill.files`.
++    var onRunning: ((Int) -> Void)?
++
++    /// `send`: a transfer's kind 49 to a device (StreamServer.sendFileMessage); `sendPart`: one whole kind 34 of
++    /// the Mac's to a device (StreamServer.sendFilePart, which calls `room` once it went); `lastInput`: when a
++    /// device last sent input (StreamServer.lastInput), by ProcessInfo's uptime.
++    init(gate: LockGate, folder: URL, testLog: Bool = false, testFree: UInt64? = nil,
++         send: @escaping (FileTransfer, NWConnection) -> Void,
++         sendPart: @escaping (Data, NWConnection) -> Void = { _, _ in },
++         lastInput: @escaping (NWConnection) -> Double? = { _ in nil },
++         selectedSource: @escaping () -> FinderFileDrag.Source? = { nil }) {
++        self.gate = gate
++        self.sendMessage = send
++        self.sendPart = sendPart
++        self.lastInput = lastInput
++        self.selectedSource = selectedSource
++        self.testLog = testLog
++        self.testFree = testFree
++        context.folder = folder
++        store = FileStore(destination: folder)
++    }
++
++    /// The monotonic clock every rule here compares.
++    private static func clock() -> Double { ProcessInfo.processInfo.systemUptime }
++
++    // MARK: From the main actor
++
++    /// What the coordinator knows now. A switch turned off stops every transfer (`off`); a session no
++    /// longer paired, its own (`notPaired`); a session gone, its own (`lost`, nobody told). A new folder
++    /// takes the next transfer; one on its way finishes where it began.
++    func update(_ new: Context) {
++        dragPermissionLock.lock()
++        dragPeers = new.share ? Set(new.peers.filter { $0.value.paired }.map { $0.key }) : []
++        dragPermissionLock.unlock()
++        queue.async { [self] in
++            let old = context
++            context = new
++            if old.folder != new.folder { store = FileStore(destination: new.folder) }
++            for id in Set(incoming.keys).union(outgoing.keys) {
++                if !new.share { stop(id, .off, tellPeer: true) }
++                else if new.peers[id] == nil { stop(id, .lost, tellPeer: false) }
++                else if new.peers[id]?.paired != true { stop(id, .notPaired, tellPeer: true) }
++            }
++            if let p = pick {
++                if !new.share || !new.gives { closePick(.off, tellPeer: true) }
++                else if new.peers[p.id] == nil { closePick(.lost, tellPeer: false) }
++                else if new.peers[p.id]?.paired != true { closePick(.notPaired, tellPeer: true) }
++            }
++            for id in arrivals.keys where new.peers[id] == nil { arrivals[id] = nil }
++            for id in pickClosed.keys where new.peers[id] == nil { pickClosed[id] = nil }
++        }
++    }
++
++    /// One session's transfers stop: it left (`lost`, `tellPeer` false), it was cut off (`notPaired`).
++    func stop(connection id: ObjectIdentifier, _ reason: FileReason, tellPeer: Bool) {
++        dragPermissionLock.lock(); dragPeers.remove(id); dragPermissionLock.unlock()
++        queue.async { [self] in
++            stop(id, reason, tellPeer: tellPeer)
++            if pick?.id == id { closePick(reason, tellPeer: tellPeer) }
++            if !tellPeer { arrivals[id] = nil; pickClosed[id] = nil }
++        }
++    }
++
++    /// Every transfer stops: the Mac locked (`locked`), its switch went off (`off`).
++    func stopAll(_ reason: FileReason, tellPeer: Bool) {
++        dragPermissionLock.lock(); dragPeers.removeAll(); dragPermissionLock.unlock()
++        queue.async { [self] in
++            for id in Set(incoming.keys).union(outgoing.keys) { stop(id, reason, tellPeer: tellPeer) }
++            if pick != nil { closePick(reason, tellPeer: tellPeer) }
++        }
++    }
++
++    /// At quit (HostShutdown): every transfer stopped and every partial deleted before the process ends.
++    /// Waits for the hub's queue (which never waits for the main thread) for a second at most, so a write
++    /// stuck on a slow volume never holds the quit; what it leaves goes before the next transfer.
++    func quit() {
++        dragPermissionLock.lock(); dragPeers.removeAll(); dragPermissionLock.unlock()
++        let done = DispatchSemaphore(value: 0)
++        queue.async { [self] in
++            for id in Set(incoming.keys).union(outgoing.keys) { stop(id, .lost, tellPeer: true) }
++            if pick != nil { closePick(.lost, tellPeer: true) }
++            if cleaned.contains(store.destination) { store.cleanLeftovers() }
++            done.signal()
++        }
++        _ = done.wait(timeout: .now() + 1)
++    }
++
++    /// The Mac's files to a device: chosen by the Mac's person (Sill's menu), or, with `pick`, the answer to the
++    /// device's own pick (its transfer, so the device takes them without asking). Offered only as
++    /// FilePolicy.macOffers allows; a pick refused says why to the device (`cancel`), the menu's in the log.
++    func send(_ urls: [URL], to connection: NWConnection, pick transfer: UInt32? = nil) {
++        queue.async { [self] in offer(urls, to: connection, pick: transfer) }
++    }
++
++    /// The pick's Open panel closed (`urls` the files chosen; nil or none: nothing chosen), or the test host's
++    /// choice answered it.
++    func pickEnded(_ connection: NWConnection, transfer: UInt32, urls: [URL]?) {
++        queue.async { [self] in
++            let id = ObjectIdentifier(connection)
++            guard let p = pick, p.id == id, p.transfer == transfer else { return }
++            pick = nil
++            pickClosed[id] = Self.clock()
++            guard let urls, !urls.isEmpty else {
++                sendMessage(.cancel(transfer: transfer, reason: .nothingChosen), connection)
++                if testLog { print("Test files: the pick of \(name(id)) ended with nothing chosen") }
++                running()
++                return
++            }
++            offer(urls, to: connection, pick: transfer)
++        }
++    }
++
++    // MARK: From the network queue
++
++    /// Kind 34 or 49 from `connection`, with the lock's reading as it arrived. `done` is called once it is
++    /// dealt with (the server reads on only while little waits here).
++    func received(_ message: StreamMessage, from connection: NWConnection, arrived: LockPolicy.Reading,
++                  done: @escaping () -> Void) {
++        if message.kind == .fileTransfer, let transfer = FileTransfer.parse(message.payload), transfer.knownOp == .cancel {
++            let id = ObjectIdentifier(connection)
++            dragPermissionLock.lock()
++            if let current = dragCopies[id], current.transfer == transfer.transfer {
++                dragCopies[id] = (current.transfer, true)
++            }
++            dragPermissionLock.unlock()
++        }
++        queue.async { [self] in
++            handle(message, from: connection, arrived: arrived)
++            done()
++        }
++    }
++
++    /// The server handed `connection` the part it held (StreamServer.onFileRoom): the next may be read.
++    func room(_ connection: NWConnection) {
++        queue.async { [self] in
++            let id = ObjectIdentifier(connection)
++            guard let o = outgoing[id], o.connection === connection else { return }
++            o.awaitingRoom = false
++            pump(o, id: id)
++        }
++    }
++
++    private func handle(_ m: StreamMessage, from c: NWConnection, arrived: LockPolicy.Reading) {
++        let id = ObjectIdentifier(c)
++        let now = Self.clock()
++        switch m.kind {
++        case .fileTransfer:
++            guard let t = FileTransfer.parse(m.payload) else { Stats.shared.bump("file.undecodable"); return }
++            switch t.knownOp {
++            case .offer?:
++                offer(t, from: c, arrived: arrived, now: now)
++            case .end?:
++                guard let i = incoming[id], i.receiver.transfer == t.transfer else { Stats.shared.bump("file.stray"); return }
++                if refusedLocked(arrived, cancels: false) { stop(id, .locked, tellPeer: true); return }
++                perform(i.receiver.end(file: t.file, sha256: t.sha256, now: now), i, id: id, now: now)
++            case .cancel?:
++                if let i = incoming[id], i.receiver.transfer == t.transfer {
++                    perform(i.receiver.peerCancelled(t.reason), i, id: id, now: now)
++                } else if let o = outgoing[id], o.sender.transfer == t.transfer {
++                    perform(o.sender.peerCancelled(t.reason), o, id: id)
++                } else if let p = pick, p.id == id, p.transfer == t.transfer {
++                    // The device gave up waiting for the panel: it closes.
++                    closePick(.cancelled, tellPeer: false)
++                }
++            case .answer?, .ack?, .done?:
++                guard let o = outgoing[id], o.sender.transfer == t.transfer else {
++                    if testLog { print("Test files: a \(t.op) from \(name(id)) for no transfer of this Mac's ignored") }
++                    return
++                }
++                // A device's word that came while the Mac read locked moves nothing (the lock stops the transfer).
++                if refusedLocked(arrived, cancels: false) { stop(id, .locked, tellPeer: true); return }
++                switch t.knownOp {
++                case .answer?:
++                    perform(o.sender.answered(t, now: now), o, id: id)
++                    if outgoing[id] === o, o.sender.phase == .sending || o.sender.phase == .finishing {
++                        if testLog { print("Test files: \(name(id)) accepted transfer \(o.sender.transfer)") }
++                        pump(o, id: id)
++                    }
++                case .ack?:
++                    perform(o.sender.acked(file: t.file, offset: t.offset, now: now), o, id: id)
++                    if outgoing[id] === o { pump(o, id: id) }
++                default:
++                    perform(o.sender.done(t), o, id: id)
++                }
++            case .pick?:
++                pick(t, from: c, arrived: arrived, now: now)
++            case nil:
++                if testLog { print("Test files: an op this build does not know from \(name(id)) ignored") }
++            }
++        case .fileChunk:
++            guard let p = FileChunk.unpack(m.payload) else { Stats.shared.bump("file.undecodable"); return }
++            guard let i = incoming[id], i.receiver.takesParts else { Stats.shared.bump("file.dropped"); return }
++            // A part that came while the Mac read locked, or is handled while it does, writes nothing.
++            if refusedLocked(arrived, cancels: false) { stop(id, .locked, tellPeer: true); return }
++            perform(i.receiver.part(id: p.id, total: p.total, offset: p.offset, count: p.bytes.count, now: now), i, id: id, now: now,
++                    bytes: p.bytes)
++        default:
++            break
++        }
++    }
++
++    /// Whether the lock refuses a message that arrived at `arrived` and is handled now (LockPolicy.decide).
++    private func refusedLocked(_ arrived: LockPolicy.Reading, cancels: Bool) -> Bool {
++        LockPolicy.decide(.files(cancels: cancels), arrived: arrived, now: gate.reading, paired: true,
++                          offConsoleView: gate.offConsoleView) != .take
++    }
++
++    /// Whether the lock refuses what the Mac would start now (an offer to a device, a pick's panel).
++    private var lockedNow: Bool { refusedLocked(gate.reading, cancels: false) }
++
++    private func name(_ id: ObjectIdentifier) -> String { context.peers[id]?.name ?? "a device" }
++
++    // MARK: From a device
++
++    private func offer(_ t: FileTransfer, from c: NWConnection, arrived: LockPolicy.Reading, now: Double) {
++        let id = ObjectIdentifier(c)
++        guard let transfer = t.transfer else { Stats.shared.bump("file.undecodable"); return }
++        let rate = FilePolicy.admits(arrivals: arrivals[id] ?? [], now: now)
++        arrivals[id] = rate.kept
++        guard let o = FilePolicy.offer(t) else { refuse(transfer, .damaged, to: c); return }
++        onOffer?(id)
++        let paired = context.peers[id]?.paired == true
++        let why = FilePolicy.answer(o, shareFiles: context.share, paired: paired, locked: refusedLocked(arrived, cancels: false),
++                                    rateAdmits: rate.taken, runningFromDevice: incoming[id] == nil ? 0 : 1,
++                                    runningOnMac: incoming.count, freeSpace: { [self] in testFree ?? store.freeSpace() })
++        if let why { refuse(transfer, why, to: c); return }
++        // What a crash or a quit left half written goes before the first transfer into this folder.
++        if cleaned.insert(store.destination).inserted {
++            let gone = store.cleanLeftovers()
++            if gone > 0 { print("Files: deleted \(gone == 1 ? "1 partial file" : "\(gone) partial files") a transfer left before.") }
++        }
++        do { try store.prepare() } catch {
++            print("Files: could not make the folder for files from devices (\((error as? FileStore.Failure).map { "\($0)" } ?? "\(error)")).")
++            refuse(transfer, (error as? FileStore.Failure)?.reason ?? .cantSave, to: c)
++            return
++        }
++        let i = Incoming(receiver: FileReceiver(offer: o, place: context.place, now: now), connection: c, store: store,
++                         device: name(id), started: now)
++        i.wantedDrop = t.drop != nil
++        if let point = t.drop, let source = selectedSource(), t.dropWindowID == source.windowID {
++            i.dragTarget = FinderFileDrag.target(source: source, point: point)
++        }
++        incoming[id] = i
++        dragPermissionLock.lock(); dragCopies[id] = (i.receiver.transfer, false); dragPermissionLock.unlock()
++        print(FilesCopy.offeredLine(files: o.files.count, bytes: o.total, device: i.device))
++        if testLog { print("Test files: accepted transfer \(transfer) from \(i.device): \(o.files.count) files, \(o.total) bytes") }
++        perform(i.receiver.accept(now: now), i, id: id, now: now)
++        running()
++    }
++
++    private func refuse(_ transfer: UInt32, _ why: FileReason, to c: NWConnection) {
++        sendMessage(.refused(transfer: transfer, reason: why), c)
++        refusals.count(why.rawValue)
++        if testLog { print("Test files: refused transfer \(transfer) from \(name(ObjectIdentifier(c))): \(why.rawValue)") }
++    }
++
++    /// The ledger's actions, in order. A write or a finish that fails skips the rest and stops the
++    /// transfer with its reason (FileReceiver's contract).
++    private func perform(_ actions: [FileReceiver.Action], _ i: Incoming, id: ObjectIdentifier, now: Double, bytes: Data = Data()) {
++        for a in actions {
++            switch a {
++            case .send(var t):
++                if t.knownOp == .done, i.wantedDrop {
++                    if let target = i.dragTarget {
++                        let result = FinderFileDrag.copy(t.kept ?? [], hashes: i.hashes, from: i.store.destination, to: target,
++                            allowed: { [self] in !lockedNow && copyAllowed(id, transfer: i.receiver.transfer)
++                                && selectedSource() == target.source })
++                        t.droppedInto = result.place
++                        t.dropRefused = result.refused
++                    } else {
++                        t.dropRefused = "Files were saved in the receiving folder. Choose an uncovered Finder folder content area to copy them there."
++                    }
++                }
++                sendMessage(t, i.connection)
++            case .open(let file):
++                do { i.staging = try i.store.open(transfer: i.receiver.transfer, file: file) }
++                catch { fail(i, id: id, error, now: now); return }
++            case .write(_, _, let count):
++                guard let s = i.staging, count == bytes.count else { fail(i, id: id, FileStore.Failure.cantSave("no staging file"), now: now); return }
++                do { try i.store.write(bytes, to: s) } catch { fail(i, id: id, error, now: now); return }
++            case .finish(let file, let sha):
++                guard let s = i.staging, let entry = i.receiver.files.first(where: { $0.id == file }) else {
++                    fail(i, id: id, FileStore.Failure.cantSave("no staging file"), now: now); return
++                }
++                i.staging = nil
++                let result: FileReceiver.Finish
++                do { result = .kept(try i.store.finish(s, size: entry.size, sha256: sha, name: entry.name, device: i.device)) }
++                catch let f as FileStore.Failure { result = f == .damaged ? .damaged : .failed(f.reason) }
++                catch { result = .failed(.cantSave) }
++                if case .kept(let name) = result { i.hashes[name] = sha }
++                if testLog { print("Test files: file \(file) of transfer \(i.receiver.transfer): \(entry.size) bytes, \(Self.word(result))") }
++                perform(i.receiver.finished(file, result, now: now), i, id: id, now: now)
++                return
++            case .deletePartials:
++                if let s = i.staging { i.store.discard(s) }
++                i.staging = nil
++            case .completed(let names):
++                print(FilesCopy.savedLine(files: names.count, bytes: i.receiver.totalBytes, device: i.device,
++                                          folder: logFolder(i.store), seconds: now - i.started))
++                finished(id, i)
++            case .stopped(let reason, let byPeer):
++                print(FilesCopy.stoppedLine(reason, device: i.device, byPeer: byPeer))
++                finished(id, i)
++            }
++        }
++    }
++
++    private static func word(_ f: FileReceiver.Finish) -> String {
++        switch f {
++        case .kept: return "kept"
++        case .damaged: return "damaged"
++        case .failed(let r): return r.rawValue
++        }
++    }
++
++    /// The destination as the log names it: "Downloads/Sill" for the default, else the folder's own name.
++    private func logFolder(_ s: FileStore) -> String {
++        s.destination == FileStore.defaultDestination.standardizedFileURL ? "Downloads/Sill" : s.destination.lastPathComponent
++    }
++
++    private func fail(_ i: Incoming, id: ObjectIdentifier, _ error: Error, now: Double) {
++        let reason = (error as? FileStore.Failure)?.reason ?? .cantSave
++        if case FileStore.Failure.cantSave(let detail)? = error as? FileStore.Failure {
++            print("Files: could not save a file from \(i.device) (\(detail)).")
++        }
++        perform(i.receiver.stop(reason, tellPeer: true), i, id: id, now: now)
++    }
++
++    /// Both directions of one session stop.
++    private func stop(_ id: ObjectIdentifier, _ reason: FileReason, tellPeer: Bool) {
++        if let i = incoming[id] { perform(i.receiver.stop(reason, tellPeer: tellPeer), i, id: id, now: Self.clock()) }
++        if let o = outgoing[id] { perform(o.sender.stop(reason, tellPeer: tellPeer), o, id: id) }
++    }
++
++    private func finished(_ id: ObjectIdentifier, _ i: Incoming) {
++        dragPermissionLock.lock(); dragCopies[id] = nil; dragPermissionLock.unlock()
++        if let s = i.staging { i.store.discard(s); i.staging = nil }
++        if incoming[id] === i { incoming[id] = nil }
++        running()
++    }
++
++    // MARK: To a device
++
++    /// A device's pick (its Get Files): FilePolicy.takesPick, then the Open panel (`onPick`); refused with a
++    /// `cancel` that says why. A person at the device (DisplayWake).
++    private func pick(_ t: FileTransfer, from c: NWConnection, arrived: LockPolicy.Reading, now: Double) {
++        let id = ObjectIdentifier(c)
++        guard let transfer = t.transfer else { Stats.shared.bump("file.undecodable"); return }
++        // Picks count against the offers' rate: a flood of picks costs nothing more than one of offers.
++        let rate = FilePolicy.admits(arrivals: arrivals[id] ?? [], now: now)
++        arrivals[id] = rate.kept
++        onOffer?(id)
++        let peer = context.peers[id]
++        var why = FilePolicy.takesPick(helloFiles: peer?.takesFiles == true ? FilePolicy.deviceTakes : nil, paired: peer?.paired == true,
++                                       locked: refusedLocked(arrived, cancels: false), shareFiles: context.share && (context.gives || t.dragFrom != nil),
++                                       sendingToDevice: outgoing[id] != nil, panelUp: pick != nil, lastClosed: pickClosed[id], now: now)
++        if why == nil, !rate.taken { why = .rate }
++        if let why {
++            sendMessage(.cancel(transfer: transfer, reason: why), c)
++            refusals.count(why.rawValue)
++            if testLog { print("Test files: refused the pick \(transfer) of \(name(id)): \(why.rawValue)") }
++            return
++        }
++        if let drag = t.dragFrom {
++            guard let source = selectedSource(), source.windowID == drag.windowID,
++                  let url = FinderFileDrag.selectedFile(source: source, point: FileTransfer.Point(x: drag.x, y: drag.y)),
++                  !lockedNow, selectedSource() == source else {
++                sendMessage(.cancel(transfer: transfer, reason: .background), c)
++                return
++            }
++            pickClosed[id] = now
++            offer([url], to: c, pick: transfer)
++            outgoing[id]?.dragSource = source
++            return
++        }
++        pick = Pick(connection: c, transfer: transfer, at: now)
++        print(FilesCopy.pickLine(device: name(id)))
++        onPick?(id, transfer)
++        running()
++    }
++
++    /// The pick's panel closes without an answer (its time, the device gone, a lock, the switch): the device is
++    /// told why, the panel's owner to close it.
++    private func closePick(_ reason: FileReason, tellPeer: Bool) {
++        guard let p = pick else { return }
++        pick = nil
++        pickClosed[p.id] = Self.clock()
++        if tellPeer { sendMessage(.cancel(transfer: p.transfer, reason: reason), p.connection) }
++        if testLog { print("Test files: the pick of \(name(p.id)) closed: \(reason.rawValue)") }
++        onPickClosed?(p.id, p.transfer)
++        running()
++    }
++
++    /// The Mac's offer to a device: its files' sizes (regular files only: a folder or a file that cannot be read
++    /// refuses the whole offer, as the device's own does), the rules, then the offer.
++    private func offer(_ urls: [URL], to c: NWConnection, pick transfer: UInt32?) {
++        let id = ObjectIdentifier(c)
++        let now = Self.clock()
++        let peer = context.peers[id]
++        let refusal: (FileReason) -> Void = { [self] why in
++            if let transfer { sendMessage(.cancel(transfer: transfer, reason: why), c) }
++            print(FilesCopy.notOfferedLine(why.rawValue, device: name(id)))
++            if testLog { print("Test files: not offered to \(name(id)): \(why.rawValue)") }
++        }
++        if let why = FilePolicy.macOffers(helloFiles: peer?.takesFiles == true ? FilePolicy.deviceTakes : nil, paired: peer?.paired == true,
++                                          locked: lockedNow, shareFiles: context.share, sendingToDevice: outgoing[id] != nil) {
++            refusal(why); return
++        }
++        guard !urls.isEmpty else { refusal(.nothingChosen); return }
++        var sizes: [UInt64] = []
++        for url in urls {
++            guard let v = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]), v.isRegularFile == true,
++                  let size = v.fileSize, size >= 0, FileManager.default.isReadableFile(atPath: url.path) else { refusal(.cantRead); return }
++            sizes.append(UInt64(size))
++        }
++        let total = sizes.reduce(UInt64(0)) { $0 &+ $1 }
++        guard sizes.count <= FilePolicy.maxFiles else { refusal(.tooMany); return }
++        guard total <= FilePolicy.maxBytes else { refusal(.tooBig); return }
++        var seen = Set<UInt32>(), ids: [UInt32] = []
++        while ids.count < sizes.count {
++            let n = UInt32.random(in: 1 ... .max)
++            if seen.insert(n).inserted { ids.append(n) }
++        }
++        let files = zip(urls, zip(ids, sizes)).map { url, f in FileTransfer.File(id: f.0, name: FileNames.clean(url.lastPathComponent), size: f.1) }
++        let number = transfer ?? UInt32.random(in: 1 ... .max)
++        let message = FileTransfer.offer(transfer: number, files: files, asked: transfer == nil ? nil : true)
++        guard message.payload != nil else { refusal(.tooMany); return }
++        let o = Outgoing(sender: FileSender(transfer: number, files: files.map { FileSender.Entry(id: $0.id, size: $0.size) }, now: now),
++                         connection: c, urls: urls, files: files, device: name(id), started: now)
++        outgoing[id] = o
++        sendMessage(message, c)
++        print(FilesCopy.offeringLine(files: files.count, bytes: total, device: o.device))
++        if testLog { print("Test files: offered transfer \(number) to \(o.device): \(files.count) files, \(total) bytes\(transfer == nil ? "" : ", asked")") }
++        running()
++    }
++
++    /// The window to this device now (FileFlow.window): away, the person's last input, its link.
++    private func window(_ id: ObjectIdentifier, _ c: NWConnection) -> Int {
++        let peer = context.peers[id]
++        let active = FileFlow.active(lastInput: lastInput(c), now: Self.clock())
++        return FileFlow.window(away: peer?.away == true, active: active, linkBehind: peer?.linkBehind == true)
++    }
++
++    /// Whatever may go now: the sender's next part (one at a time: the server holds it until the link allows and
++    /// says when it went, `room`) or a file's end, within the window.
++    private func pump(_ o: Outgoing, id: ObjectIdentifier) {
++        if let source = o.dragSource, selectedSource() != source || !dragAllowed(id) || lockedNow {
++            perform(o.sender.stop(.background, tellPeer: true), o, id: id)
++            return
++        }
++        while outgoing[id] === o, !o.awaitingRoom {
++            guard let action = o.sender.next(window: window(id, o.connection)) else { return }
++            switch action {
++            case .sendPart(let file, let offset, let count):
++                guard let bytes = read(o, file: file, offset: offset, count: count) else {
++                    perform(o.sender.stop(.cantRead, tellPeer: true), o, id: id)
++                    return
++                }
++                let size = o.files.first { $0.id == file }?.size ?? 0
++                let part = StreamMessage(kind: .fileChunk, timestamp: Date().timeIntervalSince1970, isKeyframe: false,
++                                         payload: FileChunk.pack(id: file, name: "", total: size, offset: offset, bytes: bytes))
++                o.awaitingRoom = true
++                sendPart(part.serialized(), o.connection)
++            case .sendEnd(let file):
++                let digest = Base64URL.encode(Data(o.hash.finalize()))
++                o.hash = SHA256()
++                if let r = o.reading { try? r.handle.close() }
++                o.reading = nil
++                sendMessage(.end(transfer: o.sender.transfer, file: file, sha256: digest), o.connection)
++            case .send, .completed, .stopped:
++                return   // only `next`'s two come here
++            }
++        }
++    }
++
++    /// `count` bytes of file `id` from `offset`, read in order (a file is opened at its first part and closed
++    /// after its last), hashed; nil when they cannot be read whole (the file shrank, or went).
++    private func read(_ o: Outgoing, file id: UInt32, offset: UInt64, count: Int) -> Data? {
++        guard let index = o.files.firstIndex(where: { $0.id == id }) else { return nil }
++        if o.reading?.index != index {
++            if let r = o.reading { try? r.handle.close() }
++            o.reading = nil
++            guard let handle = try? FileHandle(forReadingFrom: o.urls[index]) else { return nil }
++            o.reading = (index, handle, 0)
++        }
++        guard var r = o.reading, r.at == offset,
++              let data = try? r.handle.read(upToCount: count), data.count == count else { return nil }
++        r.at += UInt64(count)
++        o.reading = r
++        o.hash.update(data: data)
++        return data
++    }
++
++    /// The sender's actions but `next`'s: its kind 49s (a cancel), its end.
++    private func perform(_ actions: [FileSender.Action], _ o: Outgoing, id: ObjectIdentifier) {
++        for a in actions {
++            switch a {
++            case .send(let t):
++                sendMessage(t, o.connection)
++            case .sendPart, .sendEnd:
++                break   // only from `next`, in `pump`
++            case .completed:
++                print(FilesCopy.sentLine(files: o.files.count, bytes: o.sender.totalBytes, device: o.device, seconds: Self.clock() - o.started))
++                finished(id, o)
++            case .stopped(let reason, let byPeer):
++                print(FilesCopy.stoppedLine(reason, device: o.device, byPeer: byPeer, toDevice: true))
++                finished(id, o)
++            }
++        }
++    }
++
++    private func finished(_ id: ObjectIdentifier, _ o: Outgoing) {
++        if let r = o.reading { try? r.handle.close() }
++        o.reading = nil
++        if outgoing[id] === o { outgoing[id] = nil }
++        running()
++    }
++
++    // MARK: The clock
++
++    /// Once a second while a transfer runs or a pick waits: no answer, no progress (FileReceiver.tick,
++    /// FileSender.tick), the pick's panel past its time (FilePolicy.panelLimit).
++    private func running() {
++        let count = incoming.count + outgoing.count
++        onRunning?(count)
++        if count == 0, pick == nil { timer?.cancel(); timer = nil; return }
++        guard timer == nil else { return }
++        let t = DispatchSource.makeTimerSource(queue: queue)
++        t.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(200))
++        t.setEventHandler { [weak self] in
++            guard let self else { return }
++            let now = Self.clock()
++            for (id, i) in self.incoming { self.perform(i.receiver.tick(now: now), i, id: id, now: now) }
++            for (id, o) in self.outgoing {
++                self.perform(o.sender.tick(now: now), o, id: id)
++                if self.outgoing[id] === o { self.pump(o, id: id) }
++            }
++            if let p = self.pick, now - p.at >= FilePolicy.panelLimit { self.closePick(.nothingChosen, tellPeer: true) }
++        }
++        timer = t
++        t.resume()
++    }
++
++    // MARK: Test hooks
++
++    /// TEST ONLY, honoured only by a test host (DoorPolicy.isTestHost): SILL_TEST_FILES_DIR (the folder; a
++    /// synthetic host's default is its own under $TMPDIR, never ~/Downloads), SILL_TEST_FILES_LOG=1,
++    /// SILL_TEST_FILES_FREE=<bytes>, SILL_TEST_FILES_PICK=<path>[:<path>…] (a device's pick answered with these
++    /// files, no Open panel, and the list says `files` 2) and SILL_TEST_FILES_OFFER='<s> <path>[:<path>…]' (s
++    /// seconds after a device whose hello takes files connects, the host offers it these files, as Sill's menu
++    /// would). Their names are in TestHooks, which says when one is ignored.
++    struct Hooks: Equatable {
++        var folder: URL?
++        var log = false
++        var free: UInt64?
++        var pick: [URL]?
++        var offer: (seconds: Double, urls: [URL])?
++        var lines: [String] = []
++
++        static func == (a: Hooks, b: Hooks) -> Bool {
++            a.folder == b.folder && a.log == b.log && a.free == b.free && a.pick == b.pick
++                && a.offer?.seconds == b.offer?.seconds && a.offer?.urls == b.offer?.urls && a.lines == b.lines
++        }
++    }
++
++    static func testHooks(testHost: Bool, synthetic: Bool, environment env: [String: String]) -> Hooks {
++        var h = Hooks()
++        if synthetic {
++            // A synthetic host never writes into this Mac's Downloads.
++            let tmp = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
++            h.folder = tmp.appendingPathComponent("sill-test-files-\(getpid())", isDirectory: true)
++        }
++        guard testHost else { return h }
++        var dir = false
++        if let d = env["SILL_TEST_FILES_DIR"], !d.isEmpty { h.folder = URL(fileURLWithPath: d, isDirectory: true); dir = true }
++        h.log = env["SILL_TEST_FILES_LOG"] == "1"
++        if let free = env["SILL_TEST_FILES_FREE"], let n = UInt64(free) { h.free = n }
++        let paths = { (s: Substring) in s.split(separator: ":").map { URL(fileURLWithPath: String($0)) } }
++        if let p = env["SILL_TEST_FILES_PICK"], !p.isEmpty { h.pick = paths(Substring(p)) }
++        if let o = env["SILL_TEST_FILES_OFFER"], let space = o.firstIndex(of: " "), let s = Double(o[..<space]), s >= 0 {
++            let urls = paths(o[o.index(after: space)...])
++            if !urls.isEmpty { h.offer = (s, urls) }
++        }
++        // One line, only when one of them is set: a host's output is otherwise what it was (the CLI's stdout).
++        if dir || h.log || h.free != nil || h.pick != nil || h.offer != nil {
++            var line = "Test files: folder \(h.folder?.path ?? "default")\(h.log ? ", each decision logged" : "")\(h.free.map { ", free space \($0) bytes" } ?? "")"
++            if let p = h.pick { line += ", a pick answered with \(p.count == 1 ? "1 file" : "\(p.count) files")" }
++            if let o = h.offer { line += ", \(o.urls.count == 1 ? "1 file" : "\(o.urls.count) files") offered \(o.seconds) s after a device connects" }
++            h.lines.append(line)
++        }
++        return h
++    }
++}
+diff --git a/Sources/SillHost/FileStore.swift b/Sources/SillHost/FileStore.swift
+new file mode 100644
+--- /dev/null
++++ b/Sources/SillHost/FileStore.swift
+@@ -0,0 +1,223 @@
++import Foundation
++import CryptoKit
++import CoreServices
++import StreamProtocol
++
++/// Where files from devices land on the Mac, and how (docs/files-plan.md §7.1, §7.3 and §11): the
++/// destination (Downloads › Sill unless the Mac's person chose another folder) and its hidden staging folder
++/// `.Sill Incoming`, on the same volume so the last move is atomic. A file is written there under a name of
++/// Sill's own (`<transfer>-<file>.part`, created new and never through a link, mode 0600), hashed as it is
++/// written, and only once it is whole and its size and SHA-256 are the sender's is it marked as downloaded
++/// (`com.apple.quarantine` with Sill as the agent, so Gatekeeper checks an app, a package or a script in it
++/// before it opens) and where from (`kMDItemWhereFroms`), made 0644, and moved into the destination under a free
++/// name (FileNames.unique) with `renamex_np(RENAME_EXCL)`, which never replaces anything. What was partial is
++/// deleted at a cancel, a quit and the next launch. Every write goes through `write(2)`, whose failure is an
++/// error, never an exception: a full volume ends the transfer `noRoom`, not Sill.
++///
++/// Threading: none of its own. FileHub calls it on `sill.files` only. Foundation, CryptoKit and CoreServices
++/// (the quarantine's keys); checked on its own on a scratch folder (`Tests/checks/file-store`).
++package final class FileStore {
++    /// The hidden staging folder inside the destination.
++    package static let stagingName = ".Sill Incoming"
++
++    package enum Failure: Error, Equatable {
++        /// The volume is full (ENOSPC, EDQUOT).
++        case noRoom
++        /// Anything else: the folder is a link, cannot be made or written, the move failed.
++        case cantSave(String)
++        /// The file's size or SHA-256 is not the sender's.
++        case damaged
++
++        /// The transfer's reason for it.
++        package var reason: FileReason {
++            switch self {
++            case .noRoom: return .noRoom
++            case .cantSave: return .cantSave
++            case .damaged: return .damaged
++            }
++        }
++    }
++
++    /// One file on its way: its staging file, open for writing, and what has been written.
++    package final class Staging {
++        package let url: URL
++        fileprivate var fd: Int32
++        package fileprivate(set) var written: UInt64 = 0
++        fileprivate var hash = SHA256()
++
++        fileprivate init(url: URL, fd: Int32) { self.url = url; self.fd = fd }
++        deinit { if fd >= 0 { close(fd) } }
++    }
++
++    package let destination: URL
++    package var staging: URL { destination.appendingPathComponent(Self.stagingName, isDirectory: true) }
++    /// What a kept file is marked as coming from: "‹device›, through Sill" in Get Info's Where from.
++    private let agentBundleID: String
++
++    package init(destination: URL, agentBundleID: String = Bundle.main.bundleIdentifier ?? "me.saffer.sill.mac") {
++        self.destination = destination.standardizedFileURL
++        self.agentBundleID = agentBundleID
++    }
++
++    /// Downloads › Sill: a folder Sill makes, so macOS asks nothing (NSDownloadsFolderUsageDescription).
++    package static var defaultDestination: URL {
++        let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
++            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads", isDirectory: true)
++        return downloads.appendingPathComponent("Sill", isDirectory: true)
++    }
++
++    /// The destination and its staging folder, made if they are missing (0755 and 0700). Neither may be a
++    /// link: a folder Sill writes into is one it can name.
++    package func prepare() throws {
++        try makeFolder(destination, mode: 0o755)
++        try makeFolder(staging, mode: 0o700)
++    }
++
++    private func makeFolder(_ url: URL, mode: mode_t) throws {
++        var st = stat()
++        if lstat(url.path, &st) == 0 {
++            guard (st.st_mode & S_IFMT) == S_IFDIR else { throw Failure.cantSave("\(url.lastPathComponent) is not a folder") }
++            return
++        }
++        guard errno == ENOENT else { throw Failure.cantSave(String(cString: strerror(errno))) }
++        // The destination's parent (Downloads) made if it is missing; the staging folder's is the destination.
++        let parent = url.deletingLastPathComponent()
++        var pst = stat()
++        if lstat(parent.path, &pst) != 0 {
++            do { try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true) }
++            catch { throw Failure.cantSave("\(parent.lastPathComponent): \(error.localizedDescription)") }
++        }
++        guard mkdir(url.path, mode) == 0 || errno == EEXIST else { throw Failure.cantSave(String(cString: strerror(errno))) }
++        guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { throw Failure.cantSave("\(url.lastPathComponent) is not a folder") }
++    }
++
++    /// The staging file's name: Sill's own, never the sender's.
++    package static func stagingFileName(transfer: UInt32, file: UInt32) -> String {
++        String(format: "%08x-%08x.part", transfer, file)
++    }
++
++    /// A new, empty staging file for `file` of `transfer`: created exclusively, never through a link, 0600.
++    package func open(transfer: UInt32, file: UInt32) throws -> Staging {
++        try prepare()
++        let url = staging.appendingPathComponent(Self.stagingFileName(transfer: transfer, file: file))
++        let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
++        guard fd >= 0 else { throw Self.failure(errno) }
++        return Staging(url: url, fd: fd)
++    }
++
++    /// The part's bytes, at the end of what was written (parts come in order).
++    package func write(_ bytes: Data, to s: Staging) throws {
++        guard s.fd >= 0 else { throw Failure.cantSave("closed") }
++        try bytes.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
++            var done = 0
++            while done < raw.count {
++                let n = Darwin.write(s.fd, raw.baseAddress! + done, raw.count - done)
++                if n < 0 {
++                    if errno == EINTR { continue }
++                    throw Self.failure(errno)
++                }
++                done += n
++            }
++        }
++        s.hash.update(data: bytes)
++        s.written += UInt64(bytes.count)
++    }
++
++    /// The file is whole: its size and SHA-256 checked against the sender's, then marked as downloaded from
++    /// `device` and where from, 0644, and moved into the destination under a free name. Returns that name. On
++    /// any failure the staging file is deleted.
++    package func finish(_ s: Staging, size: UInt64, sha256: String, name: String, device: String) throws -> String {
++        defer { discard(s) }
++        guard s.fd >= 0 else { throw Failure.cantSave("closed") }
++        let digest = Base64URL.encode(Data(s.hash.finalize()))
++        guard s.written == size, digest == sha256 else { throw Failure.damaged }
++        guard fsync(s.fd) == 0 || errno == ENOTSUP else { throw Self.failure(errno) }
++        guard fchmod(s.fd, 0o644) == 0 else { throw Self.failure(errno) }
++        close(s.fd); s.fd = -1
++        try mark(s.url, device: device)
++        return try Self.place(FileNames.clean(name), exists: { self.exists($0) }) { candidate in
++            renamex_np(s.url.path, self.destination.appendingPathComponent(candidate).path, UInt32(RENAME_EXCL)) == 0 ? 0 : errno
++        }
++    }
++
++    /// A kept file moved into place under a free name: `cleaned`, or its next number (FileNames.unique) against what
++    /// `exists` sees and what was tried, never replacing anything. `rename` moves it there and returns 0 or its errno:
++    /// EEXIST (the name taken after all, in between or by what `exists` missed) tries the next number; any other
++    /// error is the file's failure (a full volume: noRoom).
++    static func place(_ cleaned: String, exists: (String) -> Bool, rename: (String) -> Int32) throws -> String {
++        var tried = Set<String>()
++        for _ in 0..<64 {
++            guard let candidate = FileNames.unique(cleaned, taken: { tried.contains($0.lowercased()) || exists($0) }) else { break }
++            let code = rename(candidate)
++            if code == 0 { return candidate }
++            guard code == EEXIST else { throw failure(code) }
++            tried.insert(candidate.lowercased())      // taken in between: the next number
++        }
++        throw Failure.cantSave("no free name")
++    }
++
++    /// Whether anything is at `name` in the destination, a link included (lstat: a link to nothing counts).
++    func exists(_ name: String) -> Bool {
++        var st = stat()
++        return lstat(destination.appendingPathComponent(name).path, &st) == 0
++    }
++
++    /// Quarantine with Sill as the agent and the type of an ordinary download, and Where from. A file that
++    /// cannot be marked is not kept.
++    private func mark(_ url: URL, device: String) throws {
++        var u = url
++        var values = URLResourceValues()
++        values.quarantineProperties = [
++            kLSQuarantineAgentNameKey as String: "Sill",
++            kLSQuarantineAgentBundleIdentifierKey as String: agentBundleID,
++            kLSQuarantineTypeKey as String: kLSQuarantineTypeOtherDownload as String,
++        ]
++        do { try u.setResourceValues(values) } catch { throw Failure.cantSave("quarantine: \(error.localizedDescription)") }
++        let from = "\(SafeText.label(device)), through Sill"
++        if let plist = try? PropertyListSerialization.data(fromPropertyList: [from], format: .binary, options: 0) {
++            _ = plist.withUnsafeBytes { setxattr(url.path, "com.apple.metadata:kMDItemWhereFroms", $0.baseAddress, plist.count, 0, XATTR_NOFOLLOW) }
++        }
++    }
++
++    /// The staging file closed and deleted (a cancel, a stop, a finish that failed).
++    package func discard(_ s: Staging) {
++        if s.fd >= 0 { close(s.fd); s.fd = -1 }
++        unlink(s.url.path)
++    }
++
++    /// Every leftover in the staging folder deleted: at launch, at quit, when the folder changes. Never follows
++    /// a link; never touches the destination's own files. Returns how many went.
++    @discardableResult
++    package func cleanLeftovers() -> Int {
++        var st = stat()
++        guard lstat(staging.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return 0 }
++        let names = (try? FileManager.default.contentsOfDirectory(atPath: staging.path)) ?? []
++        var gone = 0
++        for name in names where unlink(staging.appendingPathComponent(name).path) == 0 { gone += 1 }
++        return gone
++    }
++
++    /// Why a folder the Mac's person chose cannot take files from devices, in Settings' words; nil when it can:
++    /// it must be a folder, not a link to one (Sill writes only where it can name the place), and writable.
++    package static func refusal(forFolder url: URL) -> String? {
++        var st = stat()
++        guard lstat(url.path, &st) == 0 else { return "That folder can’t be found." }
++        if (st.st_mode & S_IFMT) == S_IFLNK { return "Choose the folder itself, not an alias or a link to it." }
++        guard (st.st_mode & S_IFMT) == S_IFDIR else { return "Choose a folder." }
++        guard access(url.path, W_OK) == 0 else { return "Sill can’t save files in that folder." }
++        return nil
++    }
++
++    /// The destination volume's free space for an ordinary file (nil when it cannot be read).
++    package func freeSpace() -> UInt64? {
++        let probe = (try? destination.checkResourceIsReachable()) == true ? destination : destination.deletingLastPathComponent()
++        guard let v = try? probe.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
++              let free = v.volumeAvailableCapacityForImportantUsage, free >= 0 else { return nil }
++        return UInt64(free)
++    }
++
++    /// A write's or a move's failure, by errno: a full volume, or anything else.
++    package static func failure(_ code: Int32) -> Failure {
++        code == ENOSPC || code == EDQUOT ? .noRoom : .cantSave(String(cString: strerror(code)))
++    }
++}
+diff --git a/Sources/SillHost/FinderFileDrag.swift b/Sources/SillHost/FinderFileDrag.swift
+new file mode 100644
+--- /dev/null
++++ b/Sources/SillHost/FinderFileDrag.swift
+@@ -0,0 +1,173 @@
++import ApplicationServices
++import AppKit
++import CoreGraphics
++import Foundation
++import StreamProtocol
++
++/// Optional file actions use Finder Accessibility data and never request a path from a viewer.
++/// All methods run on the file queue. Unsupported Finder views retain the saved-file fallback.
++enum FinderFileDrag {
++    struct Source: Equatable {
++        var windowID: UInt32
++        var frame: CGRect
++        var generation: UInt64
++    }
++    struct Target {
++        var source: Source
++        var point: FileTransfer.Point
++        var folder: URL
++    }
++    private struct Hit {
++        var window: AXUIElement
++        var chain: [AXUIElement]
++    }
++
++    static func target(source: Source, point: FileTransfer.Point) -> Target? {
++        guard let hit = hit(source: source, point: point),
++              let first = hit.chain.first,
++              let role = attribute(first, "AXRole") as? String,
++              ["AXScrollArea", "AXList", "AXOutline", "AXBrowser"].contains(role),
++              !hit.chain.contains(where: {
++                  attribute($0, "AXSubrole") as? String == "AXSourceList"
++                    || (attribute($0, "AXIdentifier") as? String ?? "").lowercased().contains("sidebar")
++              }),
++              let folder = fileURL(attribute(hit.window, "AXDocument")), safeFolder(folder) else { return nil }
++        return Target(source: source, point: point, folder: folder)
++    }
++
++    /// Only the actual selected item under the explicit drag point can become an outgoing offer.
++    /// Finder versions without a selected item AXURL refuse rather than exporting another selection.
++    static func selectedFile(source: Source, point: FileTransfer.Point) -> URL? {
++        guard let hit = hit(source: source, point: point) else { return nil }
++        for item in hit.chain {
++            if let url = selectedItemURL(item) { return url }
++        }
++        return nil
++    }
++
++    static func selectedItemURL(_ item: AXUIElement) -> URL? {
++        guard attribute(item, "AXSelected") as? Bool == true,
++              let url = fileURL(attribute(item, "AXURL")),
++              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .isAliasFileKey]),
++              values.isRegularFile == true, values.isSymbolicLink != true, values.isAliasFile != true else { return nil }
++        return url
++    }
++
++    /// Copy through FileStore so hashes, quarantine, partial cleanup and exclusive naming remain enforced.
++    /// The verified originals stay in the configured receiving folder, including after a partial copy.
++    static func copy(_ names: [String], hashes: [String: String], from folder: URL, to target: Target,
++                     allowed: @escaping () -> Bool) -> (place: String?, refused: String?) {
++        let deadline = ProcessInfo.processInfo.systemUptime + 2
++        let destination = FileStore(destination: target.folder)
++        var kept = 0
++        let valid = { allowed() && ProcessInfo.processInfo.systemUptime < deadline && self.target(source: target.source, point: target.point)?.folder == target.folder }
++        guard valid() else { return (nil, "The Finder target changed. Files were saved in the receiving folder.") }
++        do {
++            try destination.prepare()
++            for name in names {
++                guard valid(), let digest = hashes[name], name == URL(fileURLWithPath: name).lastPathComponent else {
++                    throw FileStore.Failure.damaged
++                }
++                let url = folder.appendingPathComponent(name)
++                let fd = open(url.path, O_RDONLY | O_NOFOLLOW)
++                guard fd >= 0 else { throw FileStore.Failure.cantSave("cannot read saved file") }
++                let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
++                defer { try? handle.close() }
++                var info = stat()
++                guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_size >= 0 else {
++                    throw FileStore.Failure.damaged
++                }
++                let entry = FileTransfer.File(id: UInt32.random(in: 1 ... .max), name: name, size: UInt64(info.st_size))
++                let staging = try destination.open(transfer: UInt32.random(in: 1 ... .max), file: entry.id)
++                var finished = false
++                defer { if !finished { destination.discard(staging) } }
++                var checked = ProcessInfo.processInfo.systemUptime
++                while let bytes = try handle.read(upToCount: FileFlow.chunkBytes), !bytes.isEmpty {
++                    guard allowed(), ProcessInfo.processInfo.systemUptime < deadline else { throw FileStore.Failure.damaged }
++                    if ProcessInfo.processInfo.systemUptime - checked >= 0.1 {
++                        guard valid() else { throw FileStore.Failure.damaged }
++                        checked = ProcessInfo.processInfo.systemUptime
++                    }
++                    try destination.write(bytes, to: staging)
++                }
++                guard valid() else { throw FileStore.Failure.damaged }
++                _ = try destination.finish(staging, size: entry.size, sha256: digest, name: name, device: "a paired device")
++                finished = true
++                kept += 1
++            }
++            return ("Finder folder", nil)
++        } catch {
++            let text = kept == 0 ? "Files were saved in the receiving folder; Finder could not accept the copy."
++                : "Some files were copied to Finder. All originals remain in the receiving folder."
++            return (nil, text)
++        }
++    }
++
++    private static func hit(source: Source, point: FileTransfer.Point) -> Hit? {
++        guard point.x.isFinite, point.y.isFinite, (0...1).contains(point.x), (0...1).contains(point.y),
++              source.frame.width > 0, source.frame.height > 0, AXIsProcessTrusted(),
++              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
++                as? [[String: Any]] else { return nil }
++        let location = CGPoint(x: source.frame.minX + point.x * source.frame.width,
++                               y: source.frame.minY + point.y * source.frame.height)
++        guard let top = list.first(where: { bounds($0)?.contains(location) == true && ($0[kCGWindowAlpha as String] as? Double ?? 1) > 0 }),
++              top[kCGWindowNumber as String] as? UInt32 == source.windowID,
++              let pid = top[kCGWindowOwnerPID as String] as? pid_t,
++              NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.finder",
++              let live = bounds(top), sameFrame(live, source.frame) else { return nil }
++        let app = AXUIElementCreateApplication(pid)
++        AXUIElementSetMessagingTimeout(app, 0.02)
++        var found: AXUIElement?
++        guard AXUIElementCopyElementAtPosition(app, Float(location.x), Float(location.y), &found) == .success,
++              var item = found else { return nil }
++        let started = ProcessInfo.processInfo.systemUptime
++        var chain: [AXUIElement] = []
++        for _ in 0..<12 {
++            guard ProcessInfo.processInfo.systemUptime - started < 0.15 else { return nil }
++            AXUIElementSetMessagingTimeout(item, 0.02)
++            var owner: pid_t = 0
++            guard AXUIElementGetPid(item, &owner) == .success, owner == pid else { return nil }
++            if attribute(item, "AXRole") as? String == "AXWindow" {
++                guard let frame = frame(item), sameFrame(frame, source.frame) else { return nil }
++                return Hit(window: item, chain: chain)
++            }
++            chain.append(item)
++            guard let parent = element(attribute(item, "AXParent")), !CFEqual(parent, item) else { return nil }
++            item = parent
++        }
++        return nil
++    }
++    private static func safeFolder(_ url: URL) -> Bool {
++        guard url.standardizedFileURL == url.resolvingSymlinksInPath().standardizedFileURL,
++              let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isAliasFileKey]),
++              values.isDirectory == true, values.isSymbolicLink != true, values.isAliasFile != true else { return false }
++        return true
++    }
++    private static func fileURL(_ value: CFTypeRef?) -> URL? {
++        let url = (value as? URL) ?? (value as? String).flatMap(URL.init(string:))
++        guard let url, url.isFileURL, url.host == nil || url.host == "" || url.host == "localhost" else { return nil }
++        return url.standardizedFileURL
++    }
++    private static func attribute(_ item: AXUIElement, _ name: String) -> CFTypeRef? {
++        var value: CFTypeRef?
++        return AXUIElementCopyAttributeValue(item, name as CFString, &value) == .success ? value : nil
++    }
++    private static func element(_ value: CFTypeRef?) -> AXUIElement? {
++        guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
++        return (value as! AXUIElement)
++    }
++    private static func frame(_ item: AXUIElement) -> CGRect? {
++        guard let position = attribute(item, "AXPosition"), CFGetTypeID(position) == AXValueGetTypeID(),
++              let size = attribute(item, "AXSize"), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
++        var point = CGPoint.zero, dimensions = CGSize.zero
++        guard AXValueGetValue(position as! AXValue, .cgPoint, &point), AXValueGetValue(size as! AXValue, .cgSize, &dimensions) else { return nil }
++        return CGRect(origin: point, size: dimensions)
++    }
++    private static func bounds(_ info: [String: Any]) -> CGRect? {
++        guard let value = info[kCGWindowBounds as String] as? NSDictionary else { return nil }
++        return CGRect(dictionaryRepresentation: value as CFDictionary)
++    }
++    private static func sameFrame(_ a: CGRect, _ b: CGRect) -> Bool {
++        abs(a.minX - b.minX) <= 0.5 && abs(a.minY - b.minY) <= 0.5 && abs(a.width - b.width) <= 0.5 && abs(a.height - b.height) <= 0.5
++    }
++}
+diff --git a/Sources/SillHost/LegacyFileSettings.swift b/Sources/SillHost/LegacyFileSettings.swift
+new file mode 100644
+--- /dev/null
++++ b/Sources/SillHost/LegacyFileSettings.swift
+@@ -0,0 +1,9 @@
++import Foundation
++
++enum LegacyFileSettings {
++    static var enabled: Bool { UserDefaults.standard.object(forKey: "shareFiles") as? Bool ?? true }
++    static var folder: URL {
++        guard let path = UserDefaults.standard.string(forKey: "filesFolder"), !path.isEmpty else { return FileStore.defaultDestination }
++        return URL(fileURLWithPath: path, isDirectory: true)
++    }
++}
+diff --git a/Sources/SillHost/LockPolicy.swift b/Sources/SillHost/LockPolicy.swift
+--- a/Sources/SillHost/LockPolicy.swift
++++ b/Sources/SillHost/LockPolicy.swift
+@@ -400,7 +400,7 @@
+             case .display: return !allowed(r).display
+             case .window: return true
+             }
+-        case .thumbnail, .appIcon, .appList, .audio, .clipboard, .cursorShape, .macPointer:
++        case .thumbnail, .appIcon, .appList, .audio, .clipboard, .cursorShape, .macPointer, .fileChunk, .fileTransfer:
+             return true
+         default:
+             return false
+@@ -409,9 +409,16 @@
+ 
+     /// The off-console view's gate (`offConsoleViewAllowed`): the sound, the clipboard, the pointer and the
+     /// cursor shape; every picture (a window's, the display's, the placeholder's) and the catalog go.
++    static func passesLocked(_ t: FileTransfer) -> Bool {
++        switch t.knownOp {
++        case .cancel?: return true
++        case .answer?: return t.accept != true
++        default: return false
++        }
++    }
+     static func viewWithholds(_ kind: StreamMessageKind) -> Bool {
+         switch kind {
+-        case .audio, .clipboard, .cursorShape, .macPointer: return true
++        case .audio, .clipboard, .cursorShape, .macPointer, .fileChunk, .fileTransfer: return true
+         default: return false
+         }
+     }
+@@ -436,6 +443,7 @@
+         /// Kind 28.
+         case gesture
+         /// Kind 32 with text: a device's Paste.
++        case files(cancels: Bool)
+         case clipboardText
+         /// Kind 32 without text: a subscription, or a stop.
+         case clipboardSubscription
+@@ -448,7 +456,7 @@
+ 
+     /// What the lock refuses, one line each a minute at most.
+     enum Refusal: String, CaseIterable, Equatable {
+-        case pick, launch, windowCommand, menus, gesture, clipboard, input
++        case pick, launch, windowCommand, menus, gesture, clipboard, input, files
+     }
+ 
+     enum Decision: Equatable {
+@@ -475,6 +483,7 @@
+         case .menuRequest: return .refuse(.menus)
+         case .gesture: return .refuse(.gesture)
+         case .clipboardText: return .refuse(.clipboard)
++        case .files(let cancels): return cancels ? .take : .refuse(.files)
+         case .input(let letsGo): return takesInput(r, paired: paired) ? .take : (letsGo ? .letGo : .refuse(.input))
+         case .menuSubscription, .clipboardSubscription, .other: return .take
+         }
+@@ -511,6 +520,8 @@
+         var l = list
+         l.windows = []
+         l.clipboard = nil
++        l.files = nil
++        l.filesDrag = nil
+         l.desktopDisplays = nil
+         l.desktopDisplay = nil
+         l.desktopDisplayNames = nil
+@@ -705,6 +716,7 @@
+         case .clipboard:
+             return "Locked: dropped " + (n == 1 ? "a device's clipboard text" : "\(n) clipboard texts from devices")
+                 + "; the clipboard waits for this Mac to be unlocked."
++        case .files: return "Locked: file transfers wait for this Mac to be unlocked."
+         case .input:
+             return "Locked: dropped " + (n == 1 ? "an input event" : "\(n) input events")
+                 + "; only a paired device types at a locked Mac, and no device at one switched to another user."
+diff --git a/Sources/SillHost/PointerWatch.swift b/Sources/SillHost/PointerWatch.swift
+--- a/Sources/SillHost/PointerWatch.swift
++++ b/Sources/SillHost/PointerWatch.swift
+@@ -90,6 +90,18 @@
+     // Under `lock`:
+     private var control = PointerControl()
+     private var geometry: Geometry?
++    private var fileDragGeneration: UInt64 = 0
++
++    /// Snapshot of the exact streamed window; a switch invalidates pending file actions.
++    func fileDragSource() -> (windowID: UInt32, frame: CGRect, generation: UInt64)? {
++        lock.lock(); defer { lock.unlock() }
++        switch geometry {
++        case .window(let id, let frame)?:
++            return (id, window?.state.bounds ?? frame, fileDragGeneration)
++        case .stagedWindow(let id, let frame)?: return (id, frame, fileDragGeneration)
++        default: return nil
++        }
++    }
+     private var fps = 60
+     /// The last location read (the real pointer's or the scripted one's), to tell a read that moved.
+     private var lastRead: CGPoint?
+@@ -135,6 +147,7 @@
+     /// A regular-mode window's state is re-read at once (off this thread).
+     func setGeometry(_ g: Geometry?, fps: Int) {
+         lock.lock()
++        if geometry != g { fileDragGeneration &+= 1 }
+         geometry = g
+         self.fps = max(1, fps)
+         var reread: CGWindowID?
+diff --git a/Sources/SillHost/StreamCoordinator.swift b/Sources/SillHost/StreamCoordinator.swift
+--- a/Sources/SillHost/StreamCoordinator.swift
++++ b/Sources/SillHost/StreamCoordinator.swift
+@@ -517,6 +517,10 @@
+     /// The clipboard both ways (kind 32, HostClipboard; docs/clipboard-plan.md), for the devices that
+     /// subscribed, while Share clipboard with devices (`HostConfig.shareClipboard`) is on. Looks at
+     /// nothing while nobody subscribes.
++    let files: FileHub
++    private let filesIdentity: Bool
++    private var filesTakers = Set<ObjectIdentifier>()
++    private var fileDefaultsObserver: NSObjectProtocol?
+     let clipboard: HostClipboard
+     /// The Mac's sound (kind 43, AudioPipeline): the sound of what streams, to the devices that play
+     /// it, while Send Audio is on. It follows the source from `active`'s didSet, as the pointer and
+@@ -636,6 +640,13 @@
+         launchID = launch
+         // A synthetic host shares a pasteboard of its own, never this Mac's clipboard.
+         clipboard = HostClipboard(server: server, enabled: config.shareClipboard, launchID: launch, synthetic: synthetic)
++        filesIdentity = remote?.identity != nil && !synthetic
++        let fileServer = server
++        let filePointer = pointer
++        files = FileHub(gate: SessionLock.shared.gate, folder: LegacyFileSettings.folder,
++                        send: { t, c in fileServer.sendFileMessage(t, to: c) },
++                        sendPart: { data, c in fileServer.sendFilePart(data, to: c) },
++                        selectedSource: { filePointer.fileDragSource().map { FinderFileDrag.Source(windowID: $0.windowID, frame: $0.frame, generation: $0.generation) } })
+         let hook = Self.testMenuHook(synthetic: synthetic)
+         testMenuPID = hook.pid
+         testMenuLine = hook.line
+@@ -821,6 +832,9 @@
+                 self.routes[id] = nil
+                 self.lastPairingWanted[id] = nil
+                 self.connections[id] = nil
++                self.filesTakers.remove(id)
++                self.files.stop(connection: id, .lost, tellPeer: false)
++                self.pushFilesContext()
+                 self.appsAndIconsSent.remove(id)
+                 self.lastPublished[id] = nil
+                 self.linkReports[id] = nil
+@@ -897,6 +911,12 @@
+         server.onMessage = { [weak self] message, connection, arrived in
+             Task { @MainActor in await self?.handle(message, from: connection, arrived: arrived) }
+         }
++        let transferHub = files
++        server.onFileMessage = { message, connection, arrived, done in transferHub.received(message, from: connection, arrived: arrived, done: done) }
++        server.onFileRoom = { connection in transferHub.room(connection) }
++        fileDefaultsObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: nil) { [weak self] _ in
++            Task { @MainActor in self?.publishSettings(); self?.broadcastList() }
++        }
+         catalog.onWindowsChanged = { [weak self] infos in
+             Task { @MainActor in await self?.windowsChanged(infos) }
+         }
+@@ -952,6 +972,11 @@
+         // they always did; a remote device keeps its paired name meanwhile.
+         server.onClientHello = { [weak self] connection, hello in
+             let id = ObjectIdentifier(connection)
++            Task { @MainActor in
++                guard let self else { return }
++                if (hello.files ?? 0) >= FilePolicy.deviceTakes { self.filesTakers.insert(id) }
++                self.pushFilesContext()
++            }
+             // A device that shows the off-console view (docs/off-console-plan.md): its hello is read after its first
+             // window list went out (the plain one: the server knew no better yet), so while the view applies it is
+             // sent the view's list now (StreamServer picks it by the hello, as every list from here on).
+@@ -2079,6 +2104,7 @@
+         // Darken this Mac's screen: a lock, the device's unlock or the Mac's own (taken back, rule 8).
+         darken.readingChanged()
+         let now = lockReading
++        if now.locked { files.stopAll(.locked, tellPeer: true) }
+         guard lockGate.established else { return }
+         let was = lockActedOn, wasView = lockActedView
+         let view = lockGate.offConsoleView
+@@ -3243,6 +3269,7 @@
+ 
+     private func markRevoked(_ id: ObjectIdentifier) {
+         guard revoked.insert(id).inserted else { return }
++        files.stop(connection: id, .notPaired, tellPeer: true)
+         // A menu choice or fetch of it still waiting for its turn is neither made nor read.
+         menus.clientRevoked(id)
+         // TEST ONLY (SILL_TEST_INPUT_LOG, a synthetic host): where its input stops landing, so a test
+@@ -3989,6 +4016,7 @@
+     /// window back and dies of the signal with no goodbye (`releaseKeysForExit`): its devices notice
+     /// by liveness.
+     package func shutdownForExit() {
++        files.quit()
+         privacy.quit()       // nothing locks this Mac from here on (a wait under way says so)
+         darken.quit()        // and its screen is lit at once
+         injector.releaseAll()
+@@ -5109,6 +5137,7 @@
+     /// happens (no goodbye), as before, but that a lock's wait under way ends with its line (only a
+     /// --synthetic host with --lock-after-session has one).
+     package func releaseKeysForExit() {
++        files.quit()
+         privacy.quit()       // nothing locks this Mac from here on (a wait under way says so)
+         darken.quit()        // and its screen is lit at once
+         injector.releaseAll()
+@@ -5118,6 +5147,7 @@
+     /// Sill.app's Quit began (applicationShouldTerminate, before an update's install step or a full-screen window
+     /// makes it wait): Lock this Mac when the last device leaves locks nothing from here on, as at a signal.
+     package func quitBegins() {
++        files.quit()
+         privacy.quit()
+         darken.quit()
+     }
+@@ -5630,6 +5660,10 @@
+         // characters as keys.
+         list.focusedWindowID = lockReading.locked ? nil : catalog.focusedWindowID
+         list.keyRepeat = KeyRepeat.generation
++        if filesIdentity {
++            list.files = LegacyFileSettings.enabled ? FilePolicy.takes : 0
++            if LegacyFileSettings.enabled && lockAllowed.pointer { list.filesDrag = 1 }
++        }
+         // The Desktop's stops (DesktopDisplays), with two or more: a device's button reads "Desktop 2" and
+         // steps with kind 47, and VoiceOver names the stop. None from a synthetic host, whose Desktop is the
+         // test pattern, but under SILL_TEST_DISPLAYS; none while locked or off console (LockPolicy.list).
+@@ -5675,6 +5709,7 @@
+         server.send(settingsMessage(state), to: connection)
+         lastPublished[id] = state
+         connections[id] = connection
++        pushFilesContext()
+         // Who this Mac is and how to reach it from afar (kind 18, signed), on both doors, only from
+         // a host with an identity. An older device skips it too.
+         if let info = remote?.macInfoMessage() { server.send(info, to: connection) }
+@@ -5801,7 +5836,22 @@
+ 
+     /// To every device whose catalog went out, its own state, when that differs from the last one
+     /// it was sent. Prints nothing, so the CLI's output only changes when a device sends a change.
++    /// Pairing, preferences and disconnects use the same queue as the upstream file ledger.
++    private func pushFilesContext() {
++        var context = FileHub.Context()
++        context.share = filesIdentity && LegacyFileSettings.enabled
++        context.folder = LegacyFileSettings.folder
++        context.place = context.folder == FileStore.defaultDestination ? FilesCopy.defaultPlace : context.folder.lastPathComponent
++        for (id, connection) in connections where !revoked.contains(id) {
++            context.peers[id] = FileHub.Peer(name: deviceName(connection), paired: sessionPaired(id),
++                                            takesFiles: filesTakers.contains(id), away: routes[id]?.isRemote == true,
++                                            linkBehind: linkReports[id] != nil)
++        }
++        files.update(context)
++    }
++
+     private func publishSettings() {
++        pushFilesContext()
+         var messages: [(NWConnection, StreamMessage)] = []
+         for (id, connection) in connections {
+             let state = settingsState(for: id)
+diff --git a/Sources/SillHost/StreamServer.swift b/Sources/SillHost/StreamServer.swift
+--- a/Sources/SillHost/StreamServer.swift
++++ b/Sources/SillHost/StreamServer.swift
+@@ -153,6 +153,8 @@
+         /// Its hello said it shows a Mac's off-console view (`Hello.offConsoleView`; docs/off-console-plan.md):
+         /// it is sent the view's window list (`broadcastList`), every other device the plain one.
+         var viewsOffConsole = false
++        var fileReadPaused = false
++        var filesQueued = 0
+         init(_ c: NWConnection) { connection = c }
+     }
+ 
+@@ -175,6 +177,8 @@
+     /// A message from a client (selectSource, launchApp), with the lock's reading as it arrived (the
+     /// gate's, LockPolicy.restrictive). Called on the network queue.
+     var onMessage: ((StreamMessage, NWConnection, LockPolicy.Reading) -> Void)?
++    var onFileMessage: ((StreamMessage, NWConnection, LockPolicy.Reading, @escaping () -> Void) -> Void)?
++    var onFileRoom: ((NWConnection) -> Void)?
+     /// A locked Mac (LockPolicy, docs/locked-mac-plan.md): SessionLock's gate, set before `start()`. From
+     /// the moment it reads locked, the server sends no picture of the Mac but its placeholder, no thumbnail,
+     /// icon, app list, sound, clipboard, pointer or cursor shape (`LockPolicy.withheld`), whatever the main
+@@ -1514,6 +1518,38 @@
+     }
+ 
+     /// Client → host messages share the same framing. Small and rare, so read them one at a time.
++    /// Isolated legacy transport for the upstream file protocol. One part waits per sender.
++    func sendFileMessage(_ transfer: FileTransfer, to connection: NWConnection) {
++        guard let payload = transfer.payload else { return }
++        let data = StreamMessage(kind: .fileTransfer, timestamp: Date().timeIntervalSince1970, isKeyframe: false, payload: payload).serialized()
++        queue.async { [self] in
++            guard let client = clients[ObjectIdentifier(connection)], !client.revoked, client.connection.state == .ready else { return }
++            if !LockPolicy.passesLocked(transfer), lockGate.withholds(.fileTransfer) { return }
++            send(data, to: client)
++        }
++    }
++    func sendFilePart(_ data: Data, to connection: NWConnection) {
++        queue.async { [self] in sendLegacyFilePart(data, to: connection) }
++    }
++    private func sendLegacyFilePart(_ data: Data, to connection: NWConnection) {
++        guard let client = clients[ObjectIdentifier(connection)], !client.revoked,
++              client.connection.state == .ready, !lockGate.withholds(.fileChunk) else { return }
++        guard FileFlow.hostMaySend(pendingBytes: client.pendingBytes, needsKeyframe: client.needsKeyframe,
++                                  keyframesInFlight: client.keyframesInFlight.count, sinceFrame: nil) else {
++            queue.asyncAfter(deadline: .now() + .milliseconds(20)) { [weak self] in self?.sendLegacyFilePart(data, to: connection) }
++            return
++        }
++        client.pendingBytes += data.count
++        client.lastSentAt = Date().timeIntervalSince1970
++        connection.send(content: data, completion: .contentProcessed { [weak self, weak client] error in
++            guard let self, let client else { return }
++            client.pendingBytes -= data.count
++            client.takenThisSecond += data.count
++            if error != nil { connection.cancel(); return }
++            self.onFileRoom?(connection)
++        })
++    }
++
+     private func receiveLoop(_ client: Client) {
+         let c = client.connection
+         c.receive(minimumIncompleteLength: StreamMessage.headerLength, maximumLength: StreamMessage.headerLength) { [weak self] data, _, isComplete, error in
+@@ -1547,6 +1583,24 @@
+                     } else if header.kind == .input || header.kind == .gesture {
+                         Stats.shared.bump("in.revoked")
+                     }
++                    self.receiveLoop(client)
++                    return
++                }
++                if header.kind == .fileChunk || header.kind == .fileTransfer {
++                    guard let callback = self.onFileMessage else { self.receiveLoop(client); return }
++                    let size = payload.count + StreamMessage.headerLength
++                    client.filesQueued += size
++                    callback(StreamMessage(kind: header.kind, timestamp: header.timestamp, isKeyframe: header.isKeyframe, payload: payload), c, arrived) {
++                        self.queue.async { [weak self, weak client] in
++                            guard let self, let client, self.clients[ObjectIdentifier(c)] === client, !client.revoked else { return }
++                            client.filesQueued -= size
++                            if client.fileReadPaused && client.filesQueued <= 1024 * 1024 {
++                                client.fileReadPaused = false
++                                self.receiveLoop(client)
++                            }
++                        }
++                    }
++                    if client.filesQueued > 2 * 1024 * 1024 { client.fileReadPaused = true; return }
+                     self.receiveLoop(client)
+                     return
+                 }
+diff --git a/Sources/SillHost/TitlebarHitTest.swift b/Sources/SillHost/TitlebarHitTest.swift
+--- a/Sources/SillHost/TitlebarHitTest.swift
++++ b/Sources/SillHost/TitlebarHitTest.swift
+@@ -1,4 +1,5 @@
+ import ApplicationServices
++import AppKit
+ import CoreGraphics
+ import Foundation
+ 
+@@ -60,6 +61,8 @@
+               let hit = found else { return nil }
+         var current = hit
+         var classification: String?
++        var selectedFile = false
++        let finder = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.finder"
+         var window: AXUIElement?
+         // Inspect only the hit and a bounded parent chain. Never enumerate the app's contents.
+         for _ in 0..<12 {
+@@ -69,6 +72,7 @@
+             guard AXUIElementGetPid(current, &owner) == .success, owner == pid,
+                   let role = attribute(current, "AXRole") as? String else { return nil }
+             if role == "AXWindow" { window = current; break }
++            if finder, FinderFileDrag.selectedItemURL(current) != nil { selectedFile = true }
+             if ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role) {
+                 classification = "text"
+             } else if classification == nil && ["AXButton", "AXPopUpButton", "AXMenuButton", "AXCheckBox",
+@@ -81,6 +85,7 @@
+         }
+         guard let window, let windowFrame = frame(window), sameFrame(windowFrame, request.frame),
+               ProcessInfo.processInfo.systemUptime - started < 0.12 else { return nil }
++        if selectedFile { return "file" }
+         if let classification { return classification }
+         // A toolbar or window container does not establish a draggable area. Only the window's
+         // own static title element, hit directly and exposing no actions, confirms background.
+diff --git a/Sources/SillMenuBar/LegacyFilesSection.swift b/Sources/SillMenuBar/LegacyFilesSection.swift
+new file mode 100644
+--- /dev/null
++++ b/Sources/SillMenuBar/LegacyFilesSection.swift
+@@ -0,0 +1,12 @@
++import SwiftUI
++
++struct LegacyFilesSection: View {
++    @AppStorage("shareFiles") private var shareFiles = true
++    var body: some View {
++        Section {
++            Toggle("Share files with devices", isOn: $shareFiles)
++            Text("Files are saved in Downloads/Sill. Dropping onto a supported Finder folder also copies the verified files there.")
++                .font(.footnote).foregroundStyle(.secondary)
++        }
++    }
++}
+diff --git a/Sources/SillMenuBar/SettingsPanes.swift b/Sources/SillMenuBar/SettingsPanes.swift
+--- a/Sources/SillMenuBar/SettingsPanes.swift
++++ b/Sources/SillMenuBar/SettingsPanes.swift
+@@ -164,6 +164,7 @@
+             ClipboardSection(shareClipboard: $settings.config.shareClipboard,
+                              access: previewClipboardAccess ?? model.permissions.clipboardAccess,
+                              allow: { model.permissions.allowClipboard() })
++            LegacyFilesSection()
+             if let preview = previewUpdates {
+                 UpdatesSection(pane: preview, automatic: .constant(true))
+             } else {
+diff --git a/Sources/StreamProtocol/Compatibility.swift b/Sources/StreamProtocol/Compatibility.swift
+--- a/Sources/StreamProtocol/Compatibility.swift
++++ b/Sources/StreamProtocol/Compatibility.swift
+@@ -102,6 +102,7 @@
+ /// connection, whose one message is kind 19. Every field is optional: `{}` decodes, so a host never
+ /// fails on a thin hello.
+ public struct Hello: Codable, Sendable, Equatable {
++    public var files: Int?
+     /// CFBundleShortVersionString: "1.0" (the iOS project's MARKETING_VERSION). What a host's floor
+     /// compares (DeviceGate).
+     public var appVersion: String?
+diff --git a/Sources/StreamProtocol/FilePolicy.swift b/Sources/StreamProtocol/FilePolicy.swift
+new file mode 100644
+--- /dev/null
++++ b/Sources/StreamProtocol/FilePolicy.swift
+@@ -0,0 +1,782 @@
++import Foundation
++
++// The rules of files and photos between a device and the Mac, both ends (docs/files-plan.md §6): who may
++// offer and when, how each end answers (FilePolicy), what a name from the other end becomes (FileNames), how
++// much of a file may be on its way at once so the picture and the person's input come first (FileFlow),
++// each transfer's ledger at its sender and at its receiver (FileSender, FileReceiver: the plan's
++// FileTransferState, §6.4), and the words both ends show (FilesCopy). Pure (Foundation only): the Mac's FileHub and FileStore and the device's
++// DeviceFiles do only what reads, writes and sends; Tests/checks/files checks this file with StreamProtocol.
++
++public enum FilePolicy {
++    /// `WindowList.files` from a host that takes files from a paired device.
++    public static let takes = 1
++    /// `WindowList.files` from a host that also gives files to one (the Open panel, the menu).
++    public static let gives = 2
++    /// `Hello.files` from a device that takes files from the Mac.
++    public static let deviceTakes = 1
++    /// The most files one transfer carries. Folders are not offered in this version.
++    public static let maxFiles = 500
++    /// The most bytes one transfer carries (100 GB, as Finder counts them).
++    public static let maxBytes: UInt64 = 100_000_000_000
++    /// What a transfer leaves free on the Mac's volume (2 GB): one that would leave less is refused.
++    public static let keepFree: UInt64 = 2_000_000_000
++    /// Offers a second from one connection; more are refused `rate`. A cancel never counts.
++    public static let offerRate = 2
++    /// Incoming transfers running on the Mac at once, from every device.
++    public static let macTransfers = 4
++    /// How long a sender waits for its offer's answer (the receiver's person deciding, at most).
++    public static let answerWait = 60.0
++    /// How long a transfer may go without progress before its sender (or receiver) stops it `stalled`.
++    public static let stallLimit = 30.0
++    /// How long the Mac's Open panel waits for a pick.
++    public static let panelLimit = 180.0
++    /// How soon after a device's own pick closed it may ask again.
++    public static let pickSpacing = 5.0
++
++    // MARK: An offer, as a receiver reads it
++
++    /// An offer as a receiver judges it: its transfer, its files in order, their total (saturating, so a
++    /// hostile size never wraps) and, from a device, where it let go.
++    public struct Offer: Equatable, Sendable {
++        public let transfer: UInt32
++        public let files: [FileTransfer.File]
++        public let total: UInt64
++        public let drop: FileTransfer.Point?
++        public let asked: Bool
++    }
++
++    /// A kind 49 `offer` as this build takes it: nil when it has no transfer, no files, or one id twice (a
++    /// receiver refuses it `damaged` when it names a transfer, and drops it otherwise). A drop point that is
++    /// not a number is dropped (saved, never dropped). Its count and total are judged by `answer`.
++    public static func offer(_ t: FileTransfer) -> Offer? {
++        guard t.knownOp == .offer, let transfer = t.transfer, let files = t.files, !files.isEmpty,
++              Set(files.map(\.id)).count == files.count else { return nil }
++        var total: UInt64 = 0
++        for f in files {
++            let (sum, over) = total.addingReportingOverflow(f.size)
++            total = over ? .max : sum
++        }
++        let drop = t.drop.flatMap { $0.x.isFinite && $0.y.isFinite ? $0 : nil }
++        return Offer(transfer: transfer, files: files, total: total, drop: drop, asked: t.asked == true)
++    }
++
++    // MARK: The device offers
++
++    /// What the device's Files rows say (docs/files-plan.md §9): hidden (nothing to show: a Mac that says
++    /// nothing of files and no version, the CLI; or a locked Mac, whose header says why), `older` (update
++    /// Sill on the Mac), `off` (its switch), `notPaired`, `busy` (a transfer of this device's runs), or
++    /// `yes`.
++    public enum Offering: Equatable, Sendable {
++        case hidden, older, off, notPaired, busy, yes
++    }
++
++    /// `hostFiles`: the last window list's `files`; `hostVersion`: its `hostVersion`; `locked`: its
++    /// `locked`; `sessionPaired`: the last kind 16's (nil before one came); `sending`: an outgoing transfer
++    /// of this session runs.
++    public static func deviceOffers(connected: Bool, hostFiles: Int?, hostVersion: String?, locked: Bool,
++                                    sessionPaired: Bool?, sending: Bool) -> Offering {
++        guard connected, !locked else { return .hidden }
++        guard let files = hostFiles else { return hostVersion == nil ? .hidden : .older }
++        guard files >= takes else { return .off }
++        guard sessionPaired == true else { return .notPaired }
++        return sending ? .busy : .yes
++    }
++
++    /// What the device's Get Files from ‹Mac›… row says (docs/files-plan.md §9): hidden unless the Mac gives
++    /// files (`files` at `gives` or more: a Mac that only takes them, its switch off, an older Mac, the CLI and a
++    /// locked Mac show no such row), `notPaired`, `busy` while a transfer from the Mac to this device runs or is
++    /// asked about, or `yes`. The same reading shows the receiving switches (Ask Before Receiving Files, Save
++    /// Photos and Videos to Photos), which matter only where a Mac gives files.
++    public static func deviceGets(connected: Bool, hostFiles: Int?, locked: Bool, sessionPaired: Bool?,
++                                  receiving: Bool) -> Offering {
++        guard connected, !locked, let files = hostFiles, files >= gives else { return .hidden }
++        guard sessionPaired == true else { return .notPaired }
++        return receiving ? .busy : .yes
++    }
++
++    /// Whether the Mac's offer answers this device's own pick, so it is taken without asking: it says
++    /// `asked`, it names the transfer the device's `pick` chose, and it came within the Open panel's time
++    /// (`panelLimit`, and `pickSlack` for the crossing) of that pick. Any other offer that says `asked` is asked
++    /// about like the Mac's unasked ones: a Mac's word alone never skips the device's question.
++    public static func askedFor(_ offer: Offer, pick: UInt32?, pickedAt: Double?, now: Double) -> Bool {
++        guard offer.asked, let pick, offer.transfer == pick, let at = pickedAt else { return false }
++        return now - at <= panelLimit + pickSlack
++    }
++
++    /// What a pick's answer may take beyond the panel's own time: the crossing and the reading of sizes.
++    public static let pickSlack = 30.0
++
++    // MARK: The Mac answers a device's offer
++
++    /// The Mac's answer to a device's offer, first failing wins: Share files with devices off; the session's
++    /// key not on the trust list now; the Mac locked or off console, at the reading the offer arrived at or
++    /// at the reading now (`locked`, LockPolicy's judgement); past the rate (`rateAdmits` false, from
++    /// `admits`); another transfer from this device running, or `macTransfers` on the Mac; more than
++    /// `maxFiles` files; more than `maxBytes`; less free space than the total and `keepFree` (`freeSpace`,
++    /// read only when everything else passed; nil when it cannot be read, which refuses nothing: the
++    /// write's own failure says so). Nil: accept. A name is never a reason: it is cleaned (FileNames).
++    public static func answer(_ offer: Offer, shareFiles: Bool, paired: Bool, locked: Bool, rateAdmits: Bool,
++                              runningFromDevice: Int, runningOnMac: Int, freeSpace: () -> UInt64?) -> FileReason? {
++        guard shareFiles else { return .off }
++        guard paired else { return .notPaired }
++        guard !locked else { return .locked }
++        guard rateAdmits else { return .rate }
++        guard runningFromDevice == 0, runningOnMac < macTransfers else { return .busy }
++        guard offer.files.count <= maxFiles else { return .tooMany }
++        guard offer.total <= maxBytes else { return .tooBig }
++        if let free = freeSpace() {
++            let (need, over) = offer.total.addingReportingOverflow(keepFree)
++            if over || free < need { return .noRoom }
++        }
++        return nil
++    }
++
++    /// The rate of a connection's offers at `now`, after `arrivals` (the times of its earlier offers the
++    /// rate took in the last second, whatever `answer` then said of them; never a cancel, which is not
++    /// counted at all): whether this one is within `offerRate` a second, and the arrivals to keep (at most
++    /// `offerRate`, so a flood costs nothing more).
++    public static func admits(arrivals: [Double], now: Double) -> (taken: Bool, kept: [Double]) {
++        let recent = arrivals.filter { now - $0 < 1 }
++        guard recent.count < offerRate else { return (false, recent) }
++        return (true, recent + [now])
++    }
++
++    // MARK: The device answers the Mac's offer
++
++    public enum DeviceAnswer: Equatable, Sendable {
++        case accept
++        /// Wait for the person: Accept, or Decline (`declined`).
++        case ask
++        case refuse(FileReason)
++    }
++
++    /// Another incoming transfer running: `busy`; over `maxFiles` or `maxBytes`: `tooMany`, `tooBig`; files
++    /// this device asked for (`askedFor`, the device's own judgement of the offer's `asked`): accept; Ask Before
++    /// Receiving Files on: ask; else accept.
++    public static func deviceAnswers(_ offer: Offer, receiving: Bool, askBefore: Bool, askedFor: Bool) -> DeviceAnswer {
++        if receiving { return .refuse(.busy) }
++        if offer.files.count > maxFiles { return .refuse(.tooMany) }
++        if offer.total > maxBytes { return .refuse(.tooBig) }
++        if askedFor { return .accept }
++        return askBefore ? .ask : .accept
++    }
++
++    // MARK: The Mac offers to a device
++
++    /// Whether the Mac may offer files to a device, nil when it may: its hello said it takes files; the
++    /// session is paired; the Mac unlocked; Share files with devices on; no other outgoing transfer to it.
++    public static func macOffers(helloFiles: Int?, paired: Bool, locked: Bool, shareFiles: Bool,
++                                 sendingToDevice: Bool) -> FileReason? {
++        guard shareFiles else { return .off }
++        guard (helloFiles ?? 0) >= deviceTakes else { return .off }
++        guard paired else { return .notPaired }
++        guard !locked else { return .locked }
++        return sendingToDevice ? .busy : nil
++    }
++
++    /// Whether the Mac shows its Open panel for a device's pick, nil when it does: as `macOffers`, and no
++    /// panel already up for any device, and none of this device's closed within `pickSpacing`.
++    public static func takesPick(helloFiles: Int?, paired: Bool, locked: Bool, shareFiles: Bool, sendingToDevice: Bool,
++                                 panelUp: Bool, lastClosed: Double?, now: Double) -> FileReason? {
++        if let why = macOffers(helloFiles: helloFiles, paired: paired, locked: locked, shareFiles: shareFiles,
++                               sendingToDevice: sendingToDevice) { return why }
++        if panelUp { return .busy }
++        if let closed = lastClosed, now - closed < pickSpacing { return .rate }
++        return nil
++    }
++}
++
++// MARK: - Names
++
++/// A file's name from the other end (docs/files-plan.md §6.2): one path component, never hidden, never
++/// empty, at most `maxBytes` of UTF-8 with its extension whole, so a number to keep it unique and the
++/// volume's 255 bytes always fit. Logs never carry one (FilesCopy).
++public enum FileNames {
++    /// The most UTF-8 bytes a cleaned name keeps.
++    public static let maxBytes = 200
++    /// An extension kept whole when a name is cut is at most this many UTF-8 bytes.
++    public static let maxExtensionBytes = 16
++    /// What an empty name becomes, and what goes in front of a name that starts with a dot.
++    public static let fallback = "File"
++    /// How many numbers `unique` tries.
++    public static let uniqueTries = 9_999
++
++    /// `/`, `:` and NUL become `-`; every other control character (C0, DEL, C1), every format character
++    /// (the bidi controls U+202A–U+202E, U+2066–U+2069, U+200E, U+200F and U+061C, the zero-width U+200B–
++    /// U+200D and U+FEFF, and the rest of Unicode's invisible Cf) and every line and paragraph separator
++    /// removed; NFC; white space trimmed at both ends and dots at the end; a name whose first byte is a dot
++    /// gets `fallback` in front (never a hidden file); empty becomes `fallback`; cut to `maxBytes` on a
++    /// character boundary, the extension (≤ `maxExtensionBytes`) kept whole. Idempotent.
++    public static func clean(_ name: String) -> String {
++        var scalars = String.UnicodeScalarView()
++        for s in name.unicodeScalars {
++            if s.value == 0 || s == "/" || s == ":" { scalars.append("-"); continue }
++            switch s.properties.generalCategory {
++            case .control, .format, .lineSeparator, .paragraphSeparator: continue
++            default: scalars.append(s)
++            }
++        }
++        var out = trimmed(String(scalars).precomposedStringWithCanonicalMapping)
++        if out.utf8.first == UInt8(ascii: ".") { out = fallback + out }
++        if out.isEmpty { out = fallback }
++        out = cut(out)
++        return out.isEmpty ? fallback : out
++    }
++
++    /// White space at both ends and dots at the end, by scalars, until neither is left.
++    static func trimmed(_ s: String) -> String {
++        var scalars = Array(s.unicodeScalars)
++        while let first = scalars.first, first.properties.isWhitespace { scalars.removeFirst() }
++        while let last = scalars.last, last.properties.isWhitespace || last == "." { scalars.removeLast() }
++        var view = String.UnicodeScalarView()
++        view.append(contentsOf: scalars)
++        return String(view)
++    }
++
++    /// `name`'s extension: what follows its last dot, when that dot is not its first scalar and the
++    /// extension is 1 to `maxExtensionBytes` UTF-8 bytes.
++    static func split(_ name: String) -> (base: String, ext: String?) {
++        let scalars = Array(name.unicodeScalars)
++        guard let dot = scalars.lastIndex(of: "."), dot > 0, dot < scalars.count - 1 else { return (name, nil) }
++        var base = String.UnicodeScalarView(), ext = String.UnicodeScalarView()
++        base.append(contentsOf: scalars[..<dot]); ext.append(contentsOf: scalars[(dot + 1)...])
++        let e = String(ext)
++        guard e.utf8.count <= maxExtensionBytes else { return (name, nil) }
++        return (String(base), e)
++    }
++
++    /// At most `maxBytes`, by whole characters, the extension kept; what the cut leaves at the end is
++    /// trimmed again.
++    static func cut(_ name: String) -> String {
++        guard name.utf8.count > maxBytes else { return name }
++        let (base, ext) = split(name)
++        let budget = ext.map { maxBytes - $0.utf8.count - 1 } ?? maxBytes
++        var kept = "", used = 0
++        for c in base {
++            let n = String(c).utf8.count
++            if used + n > budget { break }
++            kept.append(c); used += n
++        }
++        // A first character larger than the budget leaves nothing: never ".ext" (a hidden file).
++        if kept.isEmpty, ext != nil { kept = fallback }
++        return trimmed(ext.map { kept + "." + $0 } ?? kept)
++    }
++
++    /// `name`, or "name 2.ext", "name 3.ext"… whichever `taken` says is free (the folder's own answer: a
++    /// volume that ignores case counts "A.pdf" as "a.pdf"). Nil after `uniqueTries`. The move into place
++    /// is exclusive anyway, so a name taken in between is never overwritten.
++    public static func unique(_ name: String, taken: (String) -> Bool) -> String? {
++        if !taken(name) { return name }
++        let (base, ext) = split(name)
++        for n in 2...(uniqueTries + 1) {
++            let candidate = ext.map { "\(base) \(n).\($0)" } ?? "\(name) \(n)"
++            if !taken(candidate) { return candidate }
++        }
++        return nil
++    }
++}
++
++// MARK: - The window
++
++/// How much of a file may be on its way at once (docs/files-plan.md §6.3): a sender keeps at most a window
++/// of bytes beyond the receiver's last acknowledgement, so a tap waits behind at most that much, and the
++/// picture never waits behind a file's backlog.
++public enum FileFlow {
++    /// The most a sender puts in one part.
++    public static let chunkBytes = 64 * 1024
++    /// At home while the person does nothing: about 100 MB/s at 5 ms round trips.
++    public static let homeIdle = 512 * 1024
++    /// At home while the person uses the stream, or away while they do nothing.
++    public static let shared = 128 * 1024
++    /// Away while the person uses the stream, or while the link is behind or stalled: 6.5 Mbit/s at 80 ms.
++    public static let tight = 64 * 1024
++    /// Input from this device this recently counts as the person using the stream.
++    public static let activeFor = 1.0
++    /// The Mac's sends wait until the connection holds no more than this of what it was handed.
++    public static let idleBytes = 64 * 1024
++
++    public static func window(away: Bool, active: Bool, linkBehind: Bool) -> Int {
++        if linkBehind || (away && active) { return tight }
++        if away || active { return shared }
++        return homeIdle
++    }
++
++    /// Whether the person used the stream within `activeFor` of `now` (`lastInput`: their last input).
++    public static func active(lastInput: Double?, now: Double) -> Bool {
++        guard let last = lastInput else { return false }
++        return now - last < activeFor
++    }
++
++    /// Whether a part of `count` bytes may go, `inFlight` bytes being unacknowledged: within the window,
++    /// or the first when nothing is (so a window smaller than a part never stops a transfer).
++    public static func maySend(inFlight: UInt64, count: Int, window: Int) -> Bool {
++        inFlight == 0 || inFlight + UInt64(max(0, count)) <= UInt64(max(0, window))
++    }
++
++    /// The Mac's own sends to a device: only while its connection holds no more than `idleBytes` of what it
++    /// was handed (`pendingBytes`), and never while the device waits for a keyframe or one is still on its
++    /// way to it, so a frame never queues behind more than one part and a keyframe never waits for one. A
++    /// device waits for a keyframe from its connect until the first comes, and nothing streams at all while
++    /// no source is picked: so the wait holds files only while the picture moves (`sinceFrame`, the seconds
++    /// since the Mac last sent any device a frame, under `keyframeWait`; nil: none since the stream began).
++    public static func hostMaySend(pendingBytes: Int, needsKeyframe: Bool, keyframesInFlight: Int, sinceFrame: Double?) -> Bool {
++        guard pendingBytes <= idleBytes, keyframesInFlight == 0 else { return false }
++        guard needsKeyframe, let since = sinceFrame else { return true }
++        return since >= keyframeWait
++    }
++
++    /// How long without a frame to any device before a device's wait for a keyframe no longer holds the Mac's
++    /// files: a moving picture sends frames many times a second, and an asked keyframe comes within 50 ms
++    /// even of a window that shows still (HEVCEncoder.requestKeyframe).
++    public static let keyframeWait = 1.0
++}
++
++// MARK: - The ledger: a transfer at its receiver
++
++/// One transfer as its receiver keeps it (docs/files-plan.md §6.4): the offer's files, cleaned, what has
++/// been written of the one on its way, which are kept, and what to do next. Pure: driven by events (the
++/// answer, a part, an end, a finish, a cancel, a stop, the clock), it returns what its owner does, in
++/// order. The owner performs `write` and `finish` and, when either fails, skips the actions after it and
++/// calls `stop` (cantSave or noRoom). Parts come in order, file after file; anything else ends the
++/// transfer `damaged`. Nothing is written before the transfer is accepted, or after it ends.
++public struct FileReceiver: Equatable, Sendable {
++    public enum Phase: Equatable, Sendable {
++        /// Offered, not answered yet (a device's person deciding; the Mac answers at once).
++        case asking
++        case receiving
++        case done
++        /// Stopped, by either end, with its reason (one this build may not know, from the other end).
++        case cancelled(String)
++    }
++
++    public struct Entry: Equatable, Sendable {
++        public let id: UInt32
++        /// FileNames.clean of the offer's name.
++        public let name: String
++        public let size: UInt64
++        public fileprivate(set) var written: UInt64 = 0
++        /// Its name as kept, once kept.
++        public fileprivate(set) var kept: String?
++    }
++
++    public enum Action: Equatable, Sendable {
++        /// This kind 49 to the sender.
++        case send(FileTransfer)
++        /// Make this file's staging file, new and empty.
++        case open(UInt32)
++        /// Write the part's bytes at `offset` of this file's staging file.
++        case write(UInt32, offset: UInt64, count: Int)
++        /// It is whole: check its size and its SHA-256 against `sha256`, mark it, move it into place under
++        /// a free name, and report with `finished`.
++        case finish(UInt32, sha256: String)
++        /// Delete every staging file of this transfer; what was kept stays.
++        case deletePartials
++        /// Every file kept, by its name as kept: tell the person.
++        case completed([String])
++        /// Stopped: tell the person why (`byPeer`: the other end said so).
++        case stopped(String, byPeer: Bool)
++    }
++
++    /// What became of a file `finish` checked.
++    public enum Finish: Equatable, Sendable {
++        case kept(String)
++        /// Its size or its SHA-256 is not the sender's.
++        case damaged
++        /// It could not be marked or moved into place (`cantSave`), or the volume is full (`noRoom`).
++        case failed(FileReason)
++    }
++
++    public let transfer: UInt32
++    /// Where kept files are, in the receiver's words (`FileTransfer.place`).
++    public let place: String
++    public private(set) var files: [Entry]
++    public private(set) var phase: Phase = .asking
++    /// The file on its way (an index of `files`).
++    public private(set) var current = 0
++    /// The time of the offer, the answer, or the last part, end or finish.
++    public private(set) var lastProgress: Double
++
++    public init(offer: FilePolicy.Offer, place: String, now: Double) {
++        transfer = offer.transfer
++        self.place = place
++        files = offer.files.map { Entry(id: $0.id, name: FileNames.clean($0.name), size: $0.size) }
++        lastProgress = now
++    }
++
++    public var isOver: Bool {
++        switch phase {
++        case .done, .cancelled: return true
++        case .asking, .receiving: return false
++        }
++    }
++
++    /// Whether this transfer's parts are being taken (a part for another phase is dropped by its owner).
++    public var takesParts: Bool { phase == .receiving }
++    /// The names of the files kept so far, in order.
++    public var keptNames: [String] { files.compactMap(\.kept) }
++    /// What has been written in all, kept files included.
++    public var bytesWritten: UInt64 { files.reduce(0) { $0 + $1.written } }
++    public var totalBytes: UInt64 { files.reduce(0) { $0 &+ $1.size } }
++
++    public mutating func accept(now: Double) -> [Action] {
++        guard phase == .asking else { return [] }
++        phase = .receiving
++        lastProgress = now
++        return [.send(.accepted(transfer: transfer)), .open(files[0].id)]
++    }
++
++    public mutating func decline(_ reason: FileReason) -> [Action] {
++        guard phase == .asking else { return [] }
++        phase = .cancelled(reason.rawValue)
++        return [.send(.refused(transfer: transfer, reason: reason)), .stopped(reason.rawValue, byPeer: false)]
++    }
++
++    /// A kind 34 for this transfer: the next bytes of the file on its way, or the end of the transfer.
++    public mutating func part(id: UInt32, total: UInt64, offset: UInt64, count: Int, now: Double) -> [Action] {
++        guard phase == .receiving else { return [] }
++        let f = files[current]
++        guard id == f.id, total == f.size, offset == f.written, count > 0, count <= FileChunk.maxBytes,
++              UInt64(count) <= f.size - f.written else { return stop(.damaged, tellPeer: true) }
++        files[current].written += UInt64(count)
++        lastProgress = now
++        return [.write(id, offset: offset, count: count),
++                .send(.ack(transfer: transfer, file: id, offset: offset + UInt64(count)))]
++    }
++
++    /// The sender's end of the file on its way: it must be whole, and its SHA-256 well formed.
++    public mutating func end(file: UInt32?, sha256: String?, now: Double) -> [Action] {
++        guard phase == .receiving else { return [] }
++        let f = files[current]
++        guard file == f.id, f.written == f.size, let sha = sha256, Base64URL.decode(sha)?.count == 32
++        else { return stop(.damaged, tellPeer: true) }
++        lastProgress = now
++        return [.finish(f.id, sha256: sha)]
++    }
++
++    /// What `finish` found for the file on its way: kept, the next one opened or, after the last, `done`.
++    public mutating func finished(_ file: UInt32, _ result: Finish, now: Double) -> [Action] {
++        guard phase == .receiving, files[current].id == file else { return [] }
++        switch result {
++        case .damaged: return stop(.damaged, tellPeer: true)
++        case .failed(let reason): return stop(reason, tellPeer: true)
++        case .kept(let name):
++            files[current].kept = name
++            current += 1
++            lastProgress = now
++            if current < files.count { return [.open(files[current].id)] }
++            phase = .done
++            let names = keptNames
++            return [.send(.done(transfer: transfer, kept: names, place: place)), .completed(names)]
++        }
++    }
++
++    /// The sender's cancel.
++    public mutating func peerCancelled(_ reason: String?) -> [Action] {
++        guard !isOver else { return [] }
++        let why = reason ?? FileReason.lost.rawValue
++        phase = .cancelled(why)
++        return [.deletePartials, .stopped(why, byPeer: true)]
++    }
++
++    /// This end stops it: a lock, a cut-off, a write that failed, the Mac's switch, a quit, the connection
++    /// gone (`tellPeer` false then), the person's Cancel.
++    public mutating func stop(_ reason: FileReason, tellPeer: Bool) -> [Action] {
++        guard !isOver else { return [] }
++        phase = .cancelled(reason.rawValue)
++        var out: [Action] = [.deletePartials]
++        if tellPeer { out.append(.send(.cancel(transfer: transfer, reason: reason))) }
++        out.append(.stopped(reason.rawValue, byPeer: false))
++        return out
++    }
++
++    /// The clock: no answer within `answerWait` (`noAnswer`), no progress within `stallLimit` (`stalled`).
++    public mutating func tick(now: Double) -> [Action] {
++        switch phase {
++        case .asking where now - lastProgress >= FilePolicy.answerWait: return stop(.noAnswer, tellPeer: true)
++        case .receiving where now - lastProgress >= FilePolicy.stallLimit: return stop(.stalled, tellPeer: true)
++        default: return []
++        }
++    }
++}
++
++// MARK: - The ledger: a transfer at its sender
++
++/// One transfer as its sender keeps it (docs/files-plan.md §6.4): the files by id and size, how much has
++/// gone and how much the receiver acknowledged, and what to send next within the window. Pure, as
++/// FileReceiver: its owner sends the offer, then asks `next` for a part or an end whenever the window may
++/// have room (an answer, an ack, its own send done), reads and sends what it says, and passes on the
++/// receiver's messages and the clock.
++public struct FileSender: Equatable, Sendable {
++    public enum Phase: Equatable, Sendable {
++        case offering
++        case sending
++        /// Every part and end sent: waiting for the receiver's `done`.
++        case finishing
++        case done
++        case cancelled(String)
++    }
++
++    public struct Entry: Equatable, Sendable {
++        public let id: UInt32
++        public let size: UInt64
++
++        public init(id: UInt32, size: UInt64) { self.id = id; self.size = size }
++    }
++
++    public enum Action: Equatable, Sendable {
++        /// This kind 49 to the receiver.
++        case send(FileTransfer)
++        /// Read these bytes of this file and send them as one kind 34.
++        case sendPart(UInt32, offset: UInt64, count: Int)
++        /// All of this file went: send its `end` with the SHA-256 of what was read.
++        case sendEnd(UInt32)
++        /// The receiver kept every file: its `done`.
++        case completed(FileTransfer)
++        case stopped(String, byPeer: Bool)
++    }
++
++    public let transfer: UInt32
++    public let files: [Entry]
++    public private(set) var phase: Phase = .offering
++    /// The file whose parts go now.
++    public private(set) var current = 0
++    public private(set) var sentInFile: UInt64 = 0
++    public private(set) var sentTotal: UInt64 = 0
++    public private(set) var ackedTotal: UInt64 = 0
++    public private(set) var offeredAt: Double
++    public private(set) var lastProgress: Double
++    /// Each file's first byte in the whole transfer.
++    private let starts: [UInt64]
++
++    public init(transfer: UInt32, files: [Entry], now: Double) {
++        self.transfer = transfer
++        self.files = files
++        var s: [UInt64] = [], at: UInt64 = 0
++        for f in files { s.append(at); at = at &+ f.size }
++        starts = s
++        offeredAt = now
++        lastProgress = now
++    }
++
++    public var isOver: Bool {
++        switch phase {
++        case .done, .cancelled: return true
++        case .offering, .sending, .finishing: return false
++        }
++    }
++
++    public var totalBytes: UInt64 { files.reduce(0) { $0 &+ $1.size } }
++    /// Sent and not acknowledged.
++    public var inFlight: UInt64 { sentTotal - ackedTotal }
++
++    /// The receiver's answer: accepted, the sending starts (ask `next`); refused, stopped with its reason.
++    public mutating func answered(_ t: FileTransfer, now: Double) -> [Action] {
++        guard phase == .offering else { return [] }
++        if t.accept == true {
++            phase = files.isEmpty ? .finishing : .sending
++            lastProgress = now
++            return []
++        }
++        let why = t.reason ?? FileReason.declined.rawValue
++        phase = .cancelled(why)
++        return [.stopped(why, byPeer: true)]
++    }
++
++    /// The next part within `window`, or the end of a file all of whose bytes went (a file of no bytes has
++    /// only its end); nil when the window is full or nothing is left to send.
++    public mutating func next(window: Int, chunk: Int = FileFlow.chunkBytes) -> Action? {
++        guard phase == .sending, current < files.count else { return nil }
++        let f = files[current]
++        if sentInFile < f.size {
++            let count = Int(min(UInt64(max(1, chunk)), f.size - sentInFile))
++            guard FileFlow.maySend(inFlight: inFlight, count: count, window: window) else { return nil }
++            let part = Action.sendPart(f.id, offset: sentInFile, count: count)
++            sentInFile += UInt64(count)
++            sentTotal += UInt64(count)
++            return part
++        }
++        current += 1
++        sentInFile = 0
++        if current == files.count { phase = .finishing }
++        return .sendEnd(f.id)
++    }
++
++    /// The receiver has written everything of `file` before `offset`. An ack of a file not sent yet, past
++    /// what was sent, or going back ends the transfer `damaged`.
++    public mutating func acked(file: UInt32?, offset: UInt64?, now: Double) -> [Action] {
++        guard phase == .sending || phase == .finishing else { return [] }
++        guard let file, let offset, let k = files.firstIndex(where: { $0.id == file }), offset <= files[k].size
++        else { return stop(.damaged, tellPeer: true) }
++        let at = starts[k] + offset
++        guard at >= ackedTotal, at <= sentTotal else { return stop(.damaged, tellPeer: true) }
++        ackedTotal = at
++        lastProgress = now
++        return []
++    }
++
++    /// The receiver's `done`: only once every end went and every byte was acknowledged, naming every file.
++    public mutating func done(_ t: FileTransfer) -> [Action] {
++        guard !isOver else { return [] }
++        guard phase == .finishing, ackedTotal == sentTotal, sentTotal == totalBytes, t.kept?.count == files.count
++        else { return stop(.damaged, tellPeer: true) }
++        phase = .done
++        return [.completed(t)]
++    }
++
++    public mutating func peerCancelled(_ reason: String?) -> [Action] {
++        guard !isOver else { return [] }
++        let why = reason ?? FileReason.lost.rawValue
++        phase = .cancelled(why)
++        return [.stopped(why, byPeer: true)]
++    }
++
++    public mutating func stop(_ reason: FileReason, tellPeer: Bool) -> [Action] {
++        guard !isOver else { return [] }
++        phase = .cancelled(reason.rawValue)
++        var out: [Action] = []
++        if tellPeer { out.append(.send(.cancel(transfer: transfer, reason: reason))) }
++        out.append(.stopped(reason.rawValue, byPeer: false))
++        return out
++    }
++
++    /// The clock: no answer within `answerWait` (`noAnswer`), no acknowledgement within `stallLimit`
++    /// (`stalled`).
++    public mutating func tick(now: Double) -> [Action] {
++        switch phase {
++        case .offering where now - offeredAt >= FilePolicy.answerWait: return stop(.noAnswer, tellPeer: true)
++        case .sending where now - lastProgress >= FilePolicy.stallLimit,
++             .finishing where now - lastProgress >= FilePolicy.stallLimit:
++            return stop(.stalled, tellPeer: true)
++        default: return []
++        }
++    }
++}
++
++// MARK: - The words
++
++/// The words both ends show for a transfer (docs/files-plan.md §10): the reasons, and the Mac's log lines,
++/// which carry counts and sizes and never a name. The device's own rows and chips are in
++/// iOSClient/FilesCopy+Device.swift, the Mac's menu and Settings in StatusText and SettingsPanes.
++public enum FilesCopy {
++    /// Where the Mac keeps files from devices, as its menu, its log and a device say it.
++    public static let defaultPlace = "Downloads › Sill"
++
++    /// A reason as the person reads it. `mac`, `device`: the names; `name`: the file it is about, if one;
++    /// `message`: the other end's own words for a reason this build does not know (cleaned here).
++    public static func reasonLine(_ reason: String, mac: String, device: String, name: String? = nil,
++                                  message: String? = nil) -> String {
++        let file = name.map { "“\($0)”" } ?? "The file"
++        switch FileReason(rawValue: reason) {
++        case .off?: return "\(mac) doesn’t take files now."
++        case .notPaired?: return "Files go only between paired devices."
++        case .locked?: return "\(mac) is locked. Unlock it to send files."
++        case .busy?: return "Another transfer with \(mac) is still going. Try again when it’s done."
++        case .tooMany?: return "That’s more than \(FilePolicy.maxFiles) files. Send fewer at a time."
++        case .tooBig?: return "That’s more than \(FilePolicy.maxBytes / 1_000_000_000) GB. Send less at a time."
++        case .noRoom?: return "There isn’t enough room on \(mac) for these files."
++        case .rate?: return "Too many at once. Try again in a moment."
++        case .declined?: return "\(device) declined the files."
++        case .noAnswer?: return "Nobody answered on \(device)."
++        case .stalled?: return "The transfer stopped moving. Send it again."
++        case .damaged?: return "\(file) didn’t arrive whole. Send it again."
++        case .lost?: return "The connection to \(mac) ended. Send it again."
++        case .cantSave?: return "\(mac) couldn’t save \(name.map { "“\($0)”" } ?? "the files")."
++        case .cantRead?: return "Sill couldn’t read \(name.map { "“\($0)”" } ?? "the file") on this \(device)."
++        case .nothingChosen?: return "No files were chosen on \(mac)."
++        case .background?: return "Sending stopped when Sill left the screen. Send it again."
++        case .cancelled?: return "The transfer was stopped."
++        case nil:
++            let own = SafeText.label(message ?? "", limit: 200)
++            return own.isEmpty ? "\(mac) couldn’t take the files." : own
++        }
++    }
++
++    // MARK: The Mac's log (counts and sizes, never a name or a byte)
++
++    /// "12.3 MB", "512 KB", "1 byte": decimal, as Finder counts.
++    public static func size(_ bytes: UInt64) -> String {
++        if bytes == 1 { return "1 byte" }
++        if bytes < 1_000 { return "\(bytes) bytes" }
++        let units: [(Double, String)] = [(1e12, "TB"), (1e9, "GB"), (1e6, "MB"), (1e3, "KB")]
++        let b = Double(bytes)
++        for (scale, unit) in units where b >= scale {
++            let v = b / scale
++            return v < 10 ? String(format: "%.1f", v) + " " + unit : "\(Int(v.rounded())) \(unit)"
++        }
++        return "\(bytes) bytes"
++    }
++
++    static func count(_ n: Int) -> String { n == 1 ? "1 file" : "\(n) files" }
++
++    /// "Files: saved 2 files (12.3 MB) from iPad in Downloads/Sill in 4.1 s."
++    public static func savedLine(files: Int, bytes: UInt64, device: String, folder: String, seconds: Double) -> String {
++        "Files: saved \(count(files)) (\(size(bytes))) from \(device) in \(folder) in \(String(format: "%.1f", seconds)) s."
++    }
++
++    /// "Files: iPad offers 2 files (12.3 MB)."
++    public static func offeredLine(files: Int, bytes: UInt64, device: String) -> String {
++        "Files: \(device) offers \(count(files)) (\(size(bytes)))."
++    }
++
++    /// "Files: the transfer from iPad stopped (the connection ended)." `byPeer`: "iPad cancelled …". `toDevice`:
++    /// the Mac's own transfer to it, "Files: the transfer to iPad stopped (…)."
++    public static func stoppedLine(_ reason: String, device: String, byPeer: Bool, toDevice: Bool = false) -> String {
++        let why = logReason(reason)
++        return byPeer ? "Files: \(device) cancelled (\(why))." : "Files: the transfer \(toDevice ? "to" : "from") \(device) stopped (\(why))."
++    }
++
++    /// "Files: offering 2 files (12 MB) to iPad."
++    public static func offeringLine(files: Int, bytes: UInt64, device: String) -> String {
++        "Files: offering \(count(files)) (\(size(bytes))) to \(device)."
++    }
++
++    /// "Files: sent 1 file (2.0 MB) to iPad in 0.4 s."
++    public static func sentLine(files: Int, bytes: UInt64, device: String, seconds: Double) -> String {
++        "Files: sent \(count(files)) (\(size(bytes))) to \(device) in \(String(format: "%.1f", seconds)) s."
++    }
++
++    /// "Files: nothing offered to iPad (locked)." The Mac's files not offered: the rules, or the files chosen.
++    public static func notOfferedLine(_ reason: String, device: String) -> String {
++        "Files: nothing offered to \(device) (\(logReason(reason)))."
++    }
++
++    /// "Files: iPad asked for files from this Mac." A device's Get Files, which shows the Open panel.
++    public static func pickLine(device: String) -> String { "Files: \(device) asked for files from this Mac." }
++
++    /// "Files: refused 3 offers from devices: not paired (2), locked (1)." (RefusalSummary's line).
++    public static func refusedLine(_ counts: [String: Int]) -> String {
++        let total = counts.values.reduce(0, +)
++        let parts = FileReason.allCases.compactMap { r -> String? in
++            guard let n = counts[r.rawValue], n > 0 else { return nil }
++            return "\(logReason(r.rawValue)) (\(n))"
++        }
++        let others = counts.filter { FileReason(rawValue: $0.key) == nil && $0.value > 0 }.map(\.value).reduce(0, +)
++        let all = parts + (others > 0 ? ["other (\(others))"] : [])
++        return "Files: refused \(total == 1 ? "1 offer" : "\(total) offers") from devices: \(all.joined(separator: ", "))."
++    }
++
++    /// A reason in the log's words.
++    public static func logReason(_ reason: String) -> String {
++        switch FileReason(rawValue: reason) {
++        case .off?: return "Share files with devices is off"
++        case .notPaired?: return "not paired"
++        case .locked?: return "locked"
++        case .busy?: return "busy"
++        case .tooMany?: return "too many files"
++        case .tooBig?: return "too large"
++        case .noRoom?: return "not enough room"
++        case .rate?: return "too many offers"
++        case .declined?: return "declined"
++        case .noAnswer?: return "no answer"
++        case .stalled?: return "stalled"
++        case .damaged?: return "damaged"
++        case .lost?: return "the connection ended"
++        case .cantSave?: return "could not save"
++        case .cantRead?: return "could not read"
++        case .nothingChosen?: return "nothing chosen"
++        case .background?: return "Sill left the screen"
++        case .cancelled?: return "its person stopped it"
++        case nil: return "a reason this build does not know"
++        }
++    }
++}
+diff --git a/Sources/StreamProtocol/Files.swift b/Sources/StreamProtocol/Files.swift
+new file mode 100644
+--- /dev/null
++++ b/Sources/StreamProtocol/Files.swift
+@@ -0,0 +1,192 @@
++import Foundation
++
++// Files and photos between a device and the Mac (docs/files-plan.md §5): kind 34 carries a file's bytes
++// (pull request #66's FileChunk, byte for byte), kind 49 everything else (FileTransfer: the offer, the
++// answer, the acknowledgements that pace the sender, each file's SHA-256, the result, a cancel, a pick).
++// A device sends either only to a host whose window list says `files` 1 or more, on a session whose
++// kind 16 says `sessionPaired`; a host sends either only to a device whose hello says `files` (Hello).
++// The rules both ends follow are FilePolicy.swift's.
++
++/// A part of one file of an accepted transfer (kind 34, either way): pull request #66's layout, byte for
++/// byte (kept from #189, so #66 can still rebase onto it): the file's id (`UInt32` BE), its name
++/// (`UInt16` BE length, then UTF-8), its whole size and this part's offset (`UInt64` BE each), then the
++/// bytes. This protocol sends the name empty, since the offer named the file; a reader takes a name it is
++/// given and ignores it. Parts of a file come in order, file after file, each at most `maxBytes`.
++public enum FileChunk {
++    /// The most a receiver takes in one part (#66's): a larger part ends its transfer `damaged`. A sender
++    /// of this protocol sends at most `FileFlow.chunkBytes`.
++    public static let maxBytes = 512 * 1024
++    /// The fixed bytes around the name: the id (4), the name's length (2), the size and the offset (8 each).
++    public static let headerBytes = 22
++
++    public static func pack(id: UInt32, name: String, total: UInt64, offset: UInt64, bytes: Data) -> Data {
++        let n = Data(name.utf8.prefix(1024))
++        var d = Data(capacity: headerBytes + n.count + bytes.count)
++        d.appendBigEndian(id)
++        d.appendBigEndian(UInt16(n.count))
++        d.append(n)
++        d.appendBigEndian(total)
++        d.appendBigEndian(offset)
++        d.append(bytes)
++        return d
++    }
++
++    public static func unpack(_ d: Data) -> (id: UInt32, name: String, total: UInt64, offset: UInt64, bytes: Data)? {
++        guard d.count >= 6 else { return nil }
++        let id = d.readBigEndian(UInt32.self, at: 0)
++        let n = Int(d.readBigEndian(UInt16.self, at: 4))
++        guard d.count >= 6 + n + 16,
++              let name = String(data: d.subdata(in: (d.startIndex + 6)..<(d.startIndex + 6 + n)), encoding: .utf8)
++        else { return nil }
++        let total = d.readBigEndian(UInt64.self, at: 6 + n)
++        let offset = d.readBigEndian(UInt64.self, at: 14 + n)
++        return (id, name, total, offset, d.subdata(in: (d.startIndex + 22 + n)..<d.endIndex))
++    }
++}
++
++/// What a kind 49 does (`FileTransfer.op`). On the wire a String, never this enum: an op a build does not
++/// know is ignored (`FileTransfer.knownOp` nil), so a later op never fails an older peer.
++public enum FileOp: String, CaseIterable, Sendable {
++    /// The sender's files, by id, name and size, before any byte (and, from a device, where it let go).
++    case offer
++    /// The receiver's yes, or no with a reason. No byte moves before it.
++    case answer
++    /// The receiver has written everything of `file` before `offset`: the sender's window moves on.
++    case ack
++    /// The sender's last word for `file`: its SHA-256.
++    case end
++    /// Every file kept: their names as kept, and where.
++    case done
++    /// Either end stops the transfer: what was partial is deleted, what was kept stays.
++    case cancel
++    /// A device asks for the Mac's Open panel (Get Files from ‹Mac›…), only to a host that says `files` 2.
++    case pick
++}
++
++/// Why a transfer is refused or stopped (`FileTransfer.reason`). On the wire a String: a reason a build
++/// does not know is shown by the message's own words (`message`), else generic ones (FilesCopy).
++public enum FileReason: String, CaseIterable, Sendable {
++    case off, notPaired, locked, busy, tooMany, tooBig, noRoom, rate, declined, noAnswer, stalled, damaged, lost
++    case cantSave, cantRead, nothingChosen, background
++    /// Either end's person stopped it (the chip's Cancel, the menu's Stop Transfer). Not in the plan's list,
++    /// which named no reason for a person's own stop.
++    case cancelled
++}
++
++/// Kind 49, both ways: one JSON shape for every message of a transfer but its bytes (docs/files-plan.md
++/// §5.2). `op` says which (FileOp's names); every other field is optional and left out when nil. At most
++/// `maxPayload` of JSON, under the host's 1 MiB for a device's message and the device's 4 MiB for a host's.
++public struct FileTransfer: Codable, Hashable, Sendable {
++    /// One file of an offer: its id (random, unique on the connection: kind 34's id), its name as the
++    /// sender has it (the receiver cleans it, FileNames), its exact size, and its type identifier, which
++    /// is informational only (never trusted).
++    public struct File: Codable, Hashable, Sendable {
++        public var id: UInt32
++        public var name: String
++        public var size: UInt64
++        public var type: String?
++
++        public init(id: UInt32, name: String, size: UInt64, type: String? = nil) {
++            self.id = id; self.name = name; self.size = size; self.type = type
++        }
++    }
++
++    /// Where a device's finger let go, as fractions of the picture (a tap's): the files go into the app
++    /// under it. Absent: save, never drop.
++    public struct Point: Codable, Hashable, Sendable {
++        public var x: Double
++        public var y: Double
++
++        public init(x: Double, y: Double) { self.x = x; self.y = y }
++    }
++
++    /// Optional selected source identity for a drop, verified against the current streamed source.
++    public var dropWindowID: UInt32?
++    public struct DragFrom: Codable, Hashable, Sendable {
++        public var windowID: UInt32
++        public var x: Double
++        public var y: Double
++        public init(windowID: UInt32, x: Double, y: Double) { self.windowID = windowID; self.x = x; self.y = y }
++    }
++    /// An explicit drag of the selected Finder item at this point. No paths are accepted.
++    public var dragFrom: DragFrom?
++    public var op: String
++    /// Random, chosen by whoever offers (for a pick, by the device; the Mac's offer answers with it).
++    public var transfer: UInt32?
++    public var files: [File]?
++    public var drop: Point?
++    /// Mac → device: these answer the device's own pick, so it takes them without asking.
++    public var asked: Bool?
++    public var accept: Bool?
++    public var file: UInt32?
++    public var offset: UInt64?
++    /// base64url (unpadded) of the file's SHA-256.
++    public var sha256: String?
++    public var kept: [String]?
++    /// Where the files are, in the receiver's words ("Downloads › Sill").
++    public var place: String?
++    public var droppedInto: String?
++    public var dropRefused: String?
++    public var reason: String?
++    /// The sender's own words for `reason`, shown cleaned (SafeText) when the reader does not know it.
++    public var message: String?
++
++    public init(op: String, transfer: UInt32? = nil, files: [File]? = nil, drop: Point? = nil, asked: Bool? = nil,
++                accept: Bool? = nil, file: UInt32? = nil, offset: UInt64? = nil, sha256: String? = nil,
++                kept: [String]? = nil, place: String? = nil, droppedInto: String? = nil, dropRefused: String? = nil,
++                reason: String? = nil, message: String? = nil) {
++        self.op = op; self.transfer = transfer; self.files = files; self.drop = drop; self.asked = asked
++        self.accept = accept; self.file = file; self.offset = offset; self.sha256 = sha256
++        self.kept = kept; self.place = place; self.droppedInto = droppedInto; self.dropRefused = dropRefused
++        self.reason = reason; self.message = message
++    }
++
++    /// The most a kind 49's JSON may be, either way. An offer of `FilePolicy.maxFiles` files whose names
++    /// are cleaned (`FileNames.maxBytes`) fits in less than a third of it.
++    public static let maxPayload = 512 * 1024
++
++    /// The op as this build knows it; nil for one it does not (ignored).
++    public var knownOp: FileOp? { FileOp(rawValue: op) }
++    /// The reason as this build knows it; nil for none or one it does not.
++    public var knownReason: FileReason? { reason.flatMap(FileReason.init(rawValue:)) }
++
++    public static func offer(transfer: UInt32, files: [File], drop: Point? = nil, asked: Bool? = nil) -> FileTransfer {
++        FileTransfer(op: FileOp.offer.rawValue, transfer: transfer, files: files, drop: drop, asked: asked)
++    }
++    public static func accepted(transfer: UInt32) -> FileTransfer {
++        FileTransfer(op: FileOp.answer.rawValue, transfer: transfer, accept: true)
++    }
++    public static func refused(transfer: UInt32, reason: FileReason, message: String? = nil) -> FileTransfer {
++        FileTransfer(op: FileOp.answer.rawValue, transfer: transfer, accept: false, reason: reason.rawValue, message: message)
++    }
++    public static func ack(transfer: UInt32, file: UInt32, offset: UInt64) -> FileTransfer {
++        FileTransfer(op: FileOp.ack.rawValue, transfer: transfer, file: file, offset: offset)
++    }
++    public static func end(transfer: UInt32, file: UInt32, sha256: String) -> FileTransfer {
++        FileTransfer(op: FileOp.end.rawValue, transfer: transfer, file: file, sha256: sha256)
++    }
++    public static func done(transfer: UInt32, kept: [String], place: String, droppedInto: String? = nil,
++                            dropRefused: String? = nil) -> FileTransfer {
++        FileTransfer(op: FileOp.done.rawValue, transfer: transfer, kept: kept, place: place,
++                     droppedInto: droppedInto, dropRefused: dropRefused)
++    }
++    public static func cancel(transfer: UInt32, reason: FileReason, message: String? = nil) -> FileTransfer {
++        FileTransfer(op: FileOp.cancel.rawValue, transfer: transfer, reason: reason.rawValue, message: message)
++    }
++    public static func pick(transfer: UInt32) -> FileTransfer {
++        FileTransfer(op: FileOp.pick.rawValue, transfer: transfer)
++    }
++
++    /// Its JSON, or nil when that would be more than `maxPayload` (never sent).
++    public var payload: Data? {
++        let data = Wire.encode(self)
++        guard !data.isEmpty, data.count <= Self.maxPayload else { return nil }
++        return data
++    }
++
++    /// A kind 49's JSON as received: nil when it is more than `maxPayload` or not this shape.
++    public static func parse(_ payload: Data) -> FileTransfer? {
++        guard payload.count <= maxPayload else { return nil }
++        return Wire.decode(FileTransfer.self, from: payload)
++    }
++}
+diff --git a/Sources/StreamProtocol/StreamMessage.swift b/Sources/StreamProtocol/StreamMessage.swift
+--- a/Sources/StreamProtocol/StreamMessage.swift
++++ b/Sources/StreamProtocol/StreamMessage.swift
+@@ -70,6 +70,8 @@
+     // The clipboard (Clipboard.swift, ClipboardPolicy.swift), after the gesture's 28: 29, 30 and 31 are the Mac
+     // client's side streams (pull request #66, which shares this number and shape). Older readers map it to
+     // `.unknown` and skip it.
++    case fileChunk = 34
++    case fileTransfer = 49
+     case clipboard = 32      // both ways: JSON Clipboard. Device → host: any kind 32 subscribes the connection to
+                              // the Mac's copies (an empty one at connect, while the device's Share Clipboard is
+                              // on), its text becomes the Mac's clipboard, and `stop` ends the subscription; only
+diff --git a/Sources/StreamProtocol/Switcher.swift b/Sources/StreamProtocol/Switcher.swift
+--- a/Sources/StreamProtocol/Switcher.swift
++++ b/Sources/StreamProtocol/Switcher.swift
+@@ -32,6 +32,8 @@
+ }
+ 
+ public struct WindowList: Codable {
++    public var files: Int?
++    public var filesDrag: Int?
+     public var macName: String
+     public var windows: [WindowInfo]
+     public var active: StreamSource

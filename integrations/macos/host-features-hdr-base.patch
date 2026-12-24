@@ -1,0 +1,66 @@
+diff --git a/Sources/StreamProtocol/Remote.swift b/Sources/StreamProtocol/Remote.swift
+--- a/Sources/StreamProtocol/Remote.swift
++++ b/Sources/StreamProtocol/Remote.swift
+@@ -147,6 +147,8 @@
+ 
+ /// Kind 20: the Mac's answer to kind 19. The Mac closes the connection after sending it.
+ public struct PairResult: Codable, Sendable {
++    /// Optional Mac host build features, meaningful only after the pairing proof verifies.
++    public var sillMacFeatures: [String]?
+     public var ok: Bool
+     /// ok: base64url(proof_M), checked by the device before it saves anything.
+     public var proof: String?
+diff --git a/Sources/StreamProtocol/Switcher.swift b/Sources/StreamProtocol/Switcher.swift
+--- a/Sources/StreamProtocol/Switcher.swift
++++ b/Sources/StreamProtocol/Switcher.swift
+@@ -32,6 +32,8 @@
+ }
+ 
+ public struct WindowList: Codable {
++    /// Optional build features. File sharing, lock state and permissions use separate runtime gates.
++    public var sillMacFeatures: [String]?
+     public var files: Int?
+     public var filesDrag: Int?
+     public var macName: String
+diff --git a/Sources/SillHost/Door.swift b/Sources/SillHost/Door.swift
+--- a/Sources/SillHost/Door.swift
++++ b/Sources/SillHost/Door.swift
+@@ -424,7 +424,7 @@
+                 let reply: @Sendable (PairResult) -> Void = { result in
+                     queue.async {
+                         let message = StreamMessage(kind: .pairResult, timestamp: Date().timeIntervalSince1970, isKeyframe: false,
+-                                                    payload: Wire.encode(result)).serialized()
++                                                    payload: Wire.encode(SillMacFeatures.pairingResponse(result))).serialized()
+                         c.send(content: message, completion: .contentProcessed { _ in c.cancel() })
+                         queue.asyncAfter(deadline: .now() + 0.25) { c.cancel() }
+                     }
+diff --git a/Sources/SillHost/StreamCoordinator.swift b/Sources/SillHost/StreamCoordinator.swift
+--- a/Sources/SillHost/StreamCoordinator.swift
++++ b/Sources/SillHost/StreamCoordinator.swift
+@@ -5660,6 +5660,7 @@
+         // characters as keys.
+         list.focusedWindowID = lockReading.locked ? nil : catalog.focusedWindowID
+         list.keyRepeat = KeyRepeat.generation
++        list.sillMacFeatures = SillMacFeatures.advertised
+         if filesIdentity {
+             list.files = LegacyFileSettings.enabled ? FilePolicy.takes : 0
+             if LegacyFileSettings.enabled && lockAllowed.pointer { list.filesDrag = 1 }
+diff --git a/Sources/StreamProtocol/SillMacFeatures.swift b/Sources/StreamProtocol/SillMacFeatures.swift
+new file mode 100644
+--- /dev/null
++++ b/Sources/StreamProtocol/SillMacFeatures.swift
+@@ -0,0 +1,14 @@
++/// Features implemented by this Mac host build. Runtime permissions use their existing gates.
++public enum SillMacFeatures {
++    public static let implemented: [String] = ["titlebarHitTest", "focusedWindow", "finderDrag"]
++
++    public static func pairingResponse(_ result: PairResult) -> PairResult {
++        var response = result
++        response.sillMacFeatures = result.ok ? advertised : nil
++        return response
++    }
++
++    public static var advertised: [String] {
++        implemented
++    }
++}

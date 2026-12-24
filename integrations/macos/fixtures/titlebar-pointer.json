@@ -1,0 +1,14 @@
+[
+  {"name":"legacy-pointer","pointer":{"inside":true,"x":0.5,"y":0.02,"seen":4},"expected":"remote"},
+  {"name":"text-field","pointer":{"inside":true,"x":0.5,"y":0.02,"seen":4,"windowID":42,"titlebarHit":"text"},"expected":"remote"},
+  {"name":"dropdown-control","pointer":{"inside":true,"x":0.5,"y":0.02,"seen":4,"windowID":42,"titlebarHit":"control"},"expected":"remote"},
+  {"name":"confirmed-title","pointer":{"inside":true,"x":0.5,"y":0.02,"seen":4,"windowID":42,"titlebarHit":"background"},"expected":"local"},
+  {"name":"unknown-role","pointer":{"inside":true,"x":0.5,"y":0.02,"seen":4,"windowID":42},"expected":"remote"},
+  {"name":"future-role","pointer":{"inside":true,"x":0.5,"y":0.02,"seen":4,"windowID":42,"titlebarHit":"future"},"expected":"remote"},
+  {"name":"wrong-source","pointer":{"inside":true,"x":0.5,"y":0.02,"seen":4,"windowID":99,"titlebarHit":"background"},"expected":"remote"},
+  {"name":"different-point","pointer":{"inside":true,"x":0.8,"y":0.02,"seen":4,"windowID":42,"titlebarHit":"background"},"expected":"remote"},
+  {"name":"stale-input","pointer":{"inside":true,"x":0.5,"y":0.02,"seen":3,"windowID":42,"titlebarHit":"background"},"expected":"remote"},
+  {"name":"stale-arrival","ageMs":1000,"pointer":{"inside":true,"x":0.5,"y":0.02,"seen":4,"windowID":42,"titlebarHit":"background"},"expected":"remote"},
+  {"name":"off-source","pointer":{"inside":false,"seen":4},"expected":"remote"},
+  {"name":"missing-position","pointer":{"inside":true,"seen":4,"windowID":42,"titlebarHit":"background"},"expected":"remote"}
+]

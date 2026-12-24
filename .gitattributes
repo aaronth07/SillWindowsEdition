@@ -1,0 +1,6 @@
+*.patch text eol=lf
+*.swift text eol=lf
+*.png binary
+*.ico binary
+*.dll binary
+*.tar.gz binary

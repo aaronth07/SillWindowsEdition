@@ -1,0 +1,33 @@
+Sill for Windows
+
+This project interoperates with Sill and ports its version 1 wire formats,
+pairing algorithms, and protocol test vectors. The Windows application icon
+contains resized versions of the upstream Sill app icon.
+
+Sill
+Copyright 2026 Noah Saffer.
+Licensed under the Apache License, Version 2.0.
+https://github.com/Saffsanity/sill
+
+First-run setup can download FFmpeg Essentials from Gyan Doshi and the
+Microsoft Visual C++ Redistributable from Microsoft. These downloads retain
+their own license terms and are not included in the Sill archive.
+https://github.com/GyanD/codexffmpeg/releases/tag/9.1
+
+Self-contained builds include the .NET runtime and the Microsoft Windows App
+SDK. Their license terms and notices are in the release's licenses directory.
+
+The seamless hover blur uses Microsoft Win2D. Its license is in the licenses
+directory.
+
+Direct3D, Direct2D, and HDR video presentation use Vortice.Windows,
+Vortice.Mathematics, and SharpGenTools runtime libraries under the MIT License.
+See the licenses directory.
+The SharpGen.Runtime packages also list copyright (c) 2010-2017 Alexandre
+Mutel, 2017-2023 Jeremy Koritzinsky, 2023-2024 Amer Koleci.
+
+Audio encoding and decoding use the Fraunhofer FDK AAC Codec Library for
+Android, version 2.0.3. The complete license is in licenses/FDK-AAC.txt.
+The original source archive is included in third-party/fdk-aac-2.0.3.tar.gz.
+Windows audio output uses NAudio. Pairing codes use QRCoder.
+See licenses/NAudio-MIT.txt and licenses/QRCoder-MIT.txt.

@@ -1,0 +1,504 @@
+diff --git a/Sources/SillHost/FileHub.swift b/Sources/SillHost/FileHub.swift
+--- a/Sources/SillHost/FileHub.swift
++++ b/Sources/SillHost/FileHub.swift
+@@ -63,6 +63,9 @@
+         let device: String
+         let started: Double
+         var staging: FileStore.Staging?
++        var dragTarget: FinderFileDrag.Target?
++        var wantedDrop = false
++        var hashes: [String: String] = [:]
+ 
+         init(receiver: FileReceiver, connection: NWConnection, store: FileStore, device: String, started: Double) {
+             self.receiver = receiver; self.connection = connection; self.store = store; self.device = device; self.started = started
+@@ -79,6 +82,7 @@
+         let started: Double
+         /// A part was handed to the server and has not gone to the connection yet (`room` says when).
+         var awaitingRoom = false
++        var dragSource: FinderFileDrag.Source?
+         /// The file being read, its handle, and how far.
+         var reading: (index: Int, handle: FileHandle, at: UInt64)?
+         var hash = SHA256()
+@@ -102,6 +106,18 @@
+     private let sendMessage: (FileTransfer, NWConnection) -> Void
+     private let sendPart: (Data, NWConnection) -> Void
+     private let lastInput: (NWConnection) -> Double?
++    private let selectedSource: () -> FinderFileDrag.Source?
++    private let dragPermissionLock = NSLock()
++    private var dragPeers = Set<ObjectIdentifier>()
++    private var dragCopies: [ObjectIdentifier: (transfer: UInt32, cancelled: Bool)] = [:]
++    private func copyAllowed(_ id: ObjectIdentifier, transfer: UInt32) -> Bool {
++        dragPermissionLock.lock(); defer { dragPermissionLock.unlock() }
++        return dragPeers.contains(id) && dragCopies[id]?.transfer == transfer && dragCopies[id]?.cancelled == false
++    }
++    private func dragAllowed(_ id: ObjectIdentifier) -> Bool {
++        dragPermissionLock.lock(); defer { dragPermissionLock.unlock() }
++        return dragPeers.contains(id)
++    }
+     private var context = Context()
+     private var store: FileStore
+     private var incoming: [ObjectIdentifier: Incoming] = [:]
+@@ -137,11 +153,13 @@
+     init(gate: LockGate, folder: URL, testLog: Bool = false, testFree: UInt64? = nil,
+          send: @escaping (FileTransfer, NWConnection) -> Void,
+          sendPart: @escaping (Data, NWConnection) -> Void = { _, _ in },
+-         lastInput: @escaping (NWConnection) -> Double? = { _ in nil }) {
++         lastInput: @escaping (NWConnection) -> Double? = { _ in nil },
++         selectedSource: @escaping () -> FinderFileDrag.Source? = { nil }) {
+         self.gate = gate
+         self.sendMessage = send
+         self.sendPart = sendPart
+         self.lastInput = lastInput
++        self.selectedSource = selectedSource
+         self.testLog = testLog
+         self.testFree = testFree
+         context.folder = folder
+@@ -157,6 +175,9 @@
+     /// longer paired, its own (`notPaired`); a session gone, its own (`lost`, nobody told). A new folder
+     /// takes the next transfer; one on its way finishes where it began.
+     func update(_ new: Context) {
++        dragPermissionLock.lock()
++        dragPeers = new.share ? Set(new.peers.filter { $0.value.paired }.map { $0.key }) : []
++        dragPermissionLock.unlock()
+         queue.async { [self] in
+             let old = context
+             context = new
+@@ -178,6 +199,7 @@
+ 
+     /// One session's transfers stop: it left (`lost`, `tellPeer` false), it was cut off (`notPaired`).
+     func stop(connection id: ObjectIdentifier, _ reason: FileReason, tellPeer: Bool) {
++        dragPermissionLock.lock(); dragPeers.remove(id); dragPermissionLock.unlock()
+         queue.async { [self] in
+             stop(id, reason, tellPeer: tellPeer)
+             if pick?.id == id { closePick(reason, tellPeer: tellPeer) }
+@@ -187,6 +209,7 @@
+ 
+     /// Every transfer stops: the Mac locked (`locked`), its switch went off (`off`).
+     func stopAll(_ reason: FileReason, tellPeer: Bool) {
++        dragPermissionLock.lock(); dragPeers.removeAll(); dragPermissionLock.unlock()
+         queue.async { [self] in
+             for id in Set(incoming.keys).union(outgoing.keys) { stop(id, reason, tellPeer: tellPeer) }
+             if pick != nil { closePick(reason, tellPeer: tellPeer) }
+@@ -197,6 +220,7 @@
+     /// Waits for the hub's queue (which never waits for the main thread) for a second at most, so a write
+     /// stuck on a slow volume never holds the quit; what it leaves goes before the next transfer.
+     func quit() {
++        dragPermissionLock.lock(); dragPeers.removeAll(); dragPermissionLock.unlock()
+         let done = DispatchSemaphore(value: 0)
+         queue.async { [self] in
+             for id in Set(incoming.keys).union(outgoing.keys) { stop(id, .lost, tellPeer: true) }
+@@ -238,6 +262,14 @@
+     /// dealt with (the server reads on only while little waits here).
+     func received(_ message: StreamMessage, from connection: NWConnection, arrived: LockPolicy.Reading,
+                   done: @escaping () -> Void) {
++        if message.kind == .fileTransfer, let transfer = FileTransfer.parse(message.payload), transfer.knownOp == .cancel {
++            let id = ObjectIdentifier(connection)
++            dragPermissionLock.lock()
++            if let current = dragCopies[id], current.transfer == transfer.transfer {
++                dragCopies[id] = (current.transfer, true)
++            }
++            dragPermissionLock.unlock()
++        }
+         queue.async { [self] in
+             handle(message, from: connection, arrived: arrived)
+             done()
+@@ -350,7 +382,12 @@
+         }
+         let i = Incoming(receiver: FileReceiver(offer: o, place: context.place, now: now), connection: c, store: store,
+                          device: name(id), started: now)
++        i.wantedDrop = t.drop != nil
++        if let point = t.drop, let source = selectedSource(), t.dropWindowID == source.windowID {
++            i.dragTarget = FinderFileDrag.target(source: source, point: point)
++        }
+         incoming[id] = i
++        dragPermissionLock.lock(); dragCopies[id] = (i.receiver.transfer, false); dragPermissionLock.unlock()
+         print(FilesCopy.offeredLine(files: o.files.count, bytes: o.total, device: i.device))
+         if testLog { print("Test files: accepted transfer \(transfer) from \(i.device): \(o.files.count) files, \(o.total) bytes") }
+         perform(i.receiver.accept(now: now), i, id: id, now: now)
+@@ -368,7 +405,18 @@
+     private func perform(_ actions: [FileReceiver.Action], _ i: Incoming, id: ObjectIdentifier, now: Double, bytes: Data = Data()) {
+         for a in actions {
+             switch a {
+-            case .send(let t):
++            case .send(var t):
++                if t.knownOp == .done, i.wantedDrop {
++                    if let target = i.dragTarget {
++                        let result = FinderFileDrag.copy(t.kept ?? [], hashes: i.hashes, from: i.store.destination, to: target,
++                            allowed: { [self] in !lockedNow && copyAllowed(id, transfer: i.receiver.transfer)
++                                && selectedSource() == target.source })
++                        t.droppedInto = result.place
++                        t.dropRefused = result.refused
++                    } else {
++                        t.dropRefused = "Files were saved in the receiving folder. Choose an uncovered Finder folder content area to copy them there."
++                    }
++                }
+                 sendMessage(t, i.connection)
+             case .open(let file):
+                 do { i.staging = try i.store.open(transfer: i.receiver.transfer, file: file) }
+@@ -385,6 +433,7 @@
+                 do { result = .kept(try i.store.finish(s, size: entry.size, sha256: sha, name: entry.name, device: i.device)) }
+                 catch let f as FileStore.Failure { result = f == .damaged ? .damaged : .failed(f.reason) }
+                 catch { result = .failed(.cantSave) }
++                if case .kept(let name) = result { i.hashes[name] = sha }
+                 if testLog { print("Test files: file \(file) of transfer \(i.receiver.transfer): \(entry.size) bytes, \(Self.word(result))") }
+                 perform(i.receiver.finished(file, result, now: now), i, id: id, now: now)
+                 return
+@@ -430,6 +479,7 @@
+     }
+ 
+     private func finished(_ id: ObjectIdentifier, _ i: Incoming) {
++        dragPermissionLock.lock(); dragCopies[id] = nil; dragPermissionLock.unlock()
+         if let s = i.staging { i.store.discard(s); i.staging = nil }
+         if incoming[id] === i { incoming[id] = nil }
+         running()
+@@ -448,13 +498,25 @@
+         onOffer?(id)
+         let peer = context.peers[id]
+         var why = FilePolicy.takesPick(helloFiles: peer?.takesFiles == true ? FilePolicy.deviceTakes : nil, paired: peer?.paired == true,
+-                                       locked: refusedLocked(arrived, cancels: false), shareFiles: context.share && context.gives,
++                                       locked: refusedLocked(arrived, cancels: false), shareFiles: context.share && (context.gives || t.dragFrom != nil),
+                                        sendingToDevice: outgoing[id] != nil, panelUp: pick != nil, lastClosed: pickClosed[id], now: now)
+         if why == nil, !rate.taken { why = .rate }
+         if let why {
+             sendMessage(.cancel(transfer: transfer, reason: why), c)
+             refusals.count(why.rawValue)
+             if testLog { print("Test files: refused the pick \(transfer) of \(name(id)): \(why.rawValue)") }
++            return
++        }
++        if let drag = t.dragFrom {
++            guard let source = selectedSource(), source.windowID == drag.windowID,
++                  let url = FinderFileDrag.selectedFile(source: source, point: FileTransfer.Point(x: drag.x, y: drag.y)),
++                  !lockedNow, selectedSource() == source else {
++                sendMessage(.cancel(transfer: transfer, reason: .background), c)
++                return
++            }
++            pickClosed[id] = now
++            offer([url], to: c, pick: transfer)
++            outgoing[id]?.dragSource = source
+             return
+         }
+         pick = Pick(connection: c, transfer: transfer, at: now)
+@@ -528,6 +590,10 @@
+     /// Whatever may go now: the sender's next part (one at a time: the server holds it until the link allows and
+     /// says when it went, `room`) or a file's end, within the window.
+     private func pump(_ o: Outgoing, id: ObjectIdentifier) {
++        if let source = o.dragSource, selectedSource() != source || !dragAllowed(id) || lockedNow {
++            perform(o.sender.stop(.background, tellPeer: true), o, id: id)
++            return
++        }
+         while outgoing[id] === o, !o.awaitingRoom {
+             guard let action = o.sender.next(window: window(id, o.connection)) else { return }
+             switch action {
+diff --git a/Sources/SillHost/FinderFileDrag.swift b/Sources/SillHost/FinderFileDrag.swift
+new file mode 100644
+--- /dev/null
++++ b/Sources/SillHost/FinderFileDrag.swift
+@@ -0,0 +1,173 @@
++import ApplicationServices
++import AppKit
++import CoreGraphics
++import Foundation
++import StreamProtocol
++
++/// Optional file actions use Finder Accessibility data and never request a path from a viewer.
++/// All methods run on the file queue. Unsupported Finder views retain the saved-file fallback.
++enum FinderFileDrag {
++    struct Source: Equatable {
++        var windowID: UInt32
++        var frame: CGRect
++        var generation: UInt64
++    }
++    struct Target {
++        var source: Source
++        var point: FileTransfer.Point
++        var folder: URL
++    }
++    private struct Hit {
++        var window: AXUIElement
++        var chain: [AXUIElement]
++    }
++
++    static func target(source: Source, point: FileTransfer.Point) -> Target? {
++        guard let hit = hit(source: source, point: point),
++              let first = hit.chain.first,
++              let role = attribute(first, "AXRole") as? String,
++              ["AXScrollArea", "AXList", "AXOutline", "AXBrowser"].contains(role),
++              !hit.chain.contains(where: {
++                  attribute($0, "AXSubrole") as? String == "AXSourceList"
++                    || (attribute($0, "AXIdentifier") as? String ?? "").lowercased().contains("sidebar")
++              }),
++              let folder = fileURL(attribute(hit.window, "AXDocument")), safeFolder(folder) else { return nil }
++        return Target(source: source, point: point, folder: folder)
++    }
++
++    /// Only the actual selected item under the explicit drag point can become an outgoing offer.
++    /// Finder versions without a selected item AXURL refuse rather than exporting another selection.
++    static func selectedFile(source: Source, point: FileTransfer.Point) -> URL? {
++        guard let hit = hit(source: source, point: point) else { return nil }
++        for item in hit.chain {
++            if let url = selectedItemURL(item) { return url }
++        }
++        return nil
++    }
++
++    static func selectedItemURL(_ item: AXUIElement) -> URL? {
++        guard attribute(item, "AXSelected") as? Bool == true,
++              let url = fileURL(attribute(item, "AXURL")),
++              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .isAliasFileKey]),
++              values.isRegularFile == true, values.isSymbolicLink != true, values.isAliasFile != true else { return nil }
++        return url
++    }
++
++    /// Copy through FileStore so hashes, quarantine, partial cleanup and exclusive naming remain enforced.
++    /// The verified originals stay in the configured receiving folder, including after a partial copy.
++    static func copy(_ names: [String], hashes: [String: String], from folder: URL, to target: Target,
++                     allowed: @escaping () -> Bool) -> (place: String?, refused: String?) {
++        let deadline = ProcessInfo.processInfo.systemUptime + 2
++        let destination = FileStore(destination: target.folder)
++        var kept = 0
++        let valid = { allowed() && ProcessInfo.processInfo.systemUptime < deadline && self.target(source: target.source, point: target.point)?.folder == target.folder }
++        guard valid() else { return (nil, "The Finder target changed. Files were saved in the receiving folder.") }
++        do {
++            try destination.prepare()
++            for name in names {
++                guard valid(), let digest = hashes[name], name == URL(fileURLWithPath: name).lastPathComponent else {
++                    throw FileStore.Failure.damaged
++                }
++                let url = folder.appendingPathComponent(name)
++                let fd = open(url.path, O_RDONLY | O_NOFOLLOW)
++                guard fd >= 0 else { throw FileStore.Failure.cantSave("cannot read saved file") }
++                let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
++                defer { try? handle.close() }
++                var info = stat()
++                guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_size >= 0 else {
++                    throw FileStore.Failure.damaged
++                }
++                let entry = FileTransfer.File(id: UInt32.random(in: 1 ... .max), name: name, size: UInt64(info.st_size))
++                let staging = try destination.open(transfer: UInt32.random(in: 1 ... .max), file: entry.id)
++                var finished = false
++                defer { if !finished { destination.discard(staging) } }
++                var checked = ProcessInfo.processInfo.systemUptime
++                while let bytes = try handle.read(upToCount: FileFlow.chunkBytes), !bytes.isEmpty {
++                    guard allowed(), ProcessInfo.processInfo.systemUptime < deadline else { throw FileStore.Failure.damaged }
++                    if ProcessInfo.processInfo.systemUptime - checked >= 0.1 {
++                        guard valid() else { throw FileStore.Failure.damaged }
++                        checked = ProcessInfo.processInfo.systemUptime
++                    }
++                    try destination.write(bytes, to: staging)
++                }
++                guard valid() else { throw FileStore.Failure.damaged }
++                _ = try destination.finish(staging, size: entry.size, sha256: digest, name: name, device: "a paired device")
++                finished = true
++                kept += 1
++            }
++            return ("Finder folder", nil)
++        } catch {
++            let text = kept == 0 ? "Files were saved in the receiving folder; Finder could not accept the copy."
++                : "Some files were copied to Finder. All originals remain in the receiving folder."
++            return (nil, text)
++        }
++    }
++
++    private static func hit(source: Source, point: FileTransfer.Point) -> Hit? {
++        guard point.x.isFinite, point.y.isFinite, (0...1).contains(point.x), (0...1).contains(point.y),
++              source.frame.width > 0, source.frame.height > 0, AXIsProcessTrusted(),
++              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
++                as? [[String: Any]] else { return nil }
++        let location = CGPoint(x: source.frame.minX + point.x * source.frame.width,
++                               y: source.frame.minY + point.y * source.frame.height)
++        guard let top = list.first(where: { bounds($0)?.contains(location) == true && ($0[kCGWindowAlpha as String] as? Double ?? 1) > 0 }),
++              top[kCGWindowNumber as String] as? UInt32 == source.windowID,
++              let pid = top[kCGWindowOwnerPID as String] as? pid_t,
++              NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.finder",
++              let live = bounds(top), sameFrame(live, source.frame) else { return nil }
++        let app = AXUIElementCreateApplication(pid)
++        AXUIElementSetMessagingTimeout(app, 0.02)
++        var found: AXUIElement?
++        guard AXUIElementCopyElementAtPosition(app, Float(location.x), Float(location.y), &found) == .success,
++              var item = found else { return nil }
++        let started = ProcessInfo.processInfo.systemUptime
++        var chain: [AXUIElement] = []
++        for _ in 0..<12 {
++            guard ProcessInfo.processInfo.systemUptime - started < 0.15 else { return nil }
++            AXUIElementSetMessagingTimeout(item, 0.02)
++            var owner: pid_t = 0
++            guard AXUIElementGetPid(item, &owner) == .success, owner == pid else { return nil }
++            if attribute(item, "AXRole") as? String == "AXWindow" {
++                guard let frame = frame(item), sameFrame(frame, source.frame) else { return nil }
++                return Hit(window: item, chain: chain)
++            }
++            chain.append(item)
++            guard let parent = element(attribute(item, "AXParent")), !CFEqual(parent, item) else { return nil }
++            item = parent
++        }
++        return nil
++    }
++    private static func safeFolder(_ url: URL) -> Bool {
++        guard url.standardizedFileURL == url.resolvingSymlinksInPath().standardizedFileURL,
++              let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isAliasFileKey]),
++              values.isDirectory == true, values.isSymbolicLink != true, values.isAliasFile != true else { return false }
++        return true
++    }
++    private static func fileURL(_ value: CFTypeRef?) -> URL? {
++        let url = (value as? URL) ?? (value as? String).flatMap(URL.init(string:))
++        guard let url, url.isFileURL, url.host == nil || url.host == "" || url.host == "localhost" else { return nil }
++        return url.standardizedFileURL
++    }
++    private static func attribute(_ item: AXUIElement, _ name: String) -> CFTypeRef? {
++        var value: CFTypeRef?
++        return AXUIElementCopyAttributeValue(item, name as CFString, &value) == .success ? value : nil
++    }
++    private static func element(_ value: CFTypeRef?) -> AXUIElement? {
++        guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
++        return (value as! AXUIElement)
++    }
++    private static func frame(_ item: AXUIElement) -> CGRect? {
++        guard let position = attribute(item, "AXPosition"), CFGetTypeID(position) == AXValueGetTypeID(),
++              let size = attribute(item, "AXSize"), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
++        var point = CGPoint.zero, dimensions = CGSize.zero
++        guard AXValueGetValue(position as! AXValue, .cgPoint, &point), AXValueGetValue(size as! AXValue, .cgSize, &dimensions) else { return nil }
++        return CGRect(origin: point, size: dimensions)
++    }
++    private static func bounds(_ info: [String: Any]) -> CGRect? {
++        guard let value = info[kCGWindowBounds as String] as? NSDictionary else { return nil }
++        return CGRect(dictionaryRepresentation: value as CFDictionary)
++    }
++    private static func sameFrame(_ a: CGRect, _ b: CGRect) -> Bool {
++        abs(a.minX - b.minX) <= 0.5 && abs(a.minY - b.minY) <= 0.5 && abs(a.width - b.width) <= 0.5 && abs(a.height - b.height) <= 0.5
++    }
++}
+diff --git a/Sources/SillHost/LockPolicy.swift b/Sources/SillHost/LockPolicy.swift
+--- a/Sources/SillHost/LockPolicy.swift
++++ b/Sources/SillHost/LockPolicy.swift
+@@ -549,6 +549,7 @@
+         l.desktopDisplayNames = nil
+         l.desktopVirtual = nil
+         l.files = nil
++        l.filesDrag = nil
+         l.locked = true
+         l.offConsole = r == .offConsole ? true : nil
+         if view, r == .offConsole { l.windows = list.windows; l.offConsoleView = true }
+diff --git a/Sources/SillHost/PointerWatch.swift b/Sources/SillHost/PointerWatch.swift
+--- a/Sources/SillHost/PointerWatch.swift
++++ b/Sources/SillHost/PointerWatch.swift
+@@ -90,6 +90,18 @@
+     // Under `lock`:
+     private var control = PointerControl()
+     private var geometry: Geometry?
++    private var fileDragGeneration: UInt64 = 0
++
++    /// Snapshot of the exact streamed window; a switch invalidates pending file actions.
++    func fileDragSource() -> (windowID: UInt32, frame: CGRect, generation: UInt64)? {
++        lock.lock(); defer { lock.unlock() }
++        switch geometry {
++        case .window(let id, let frame)?:
++            return (id, window?.state.bounds ?? frame, fileDragGeneration)
++        case .stagedWindow(let id, let frame)?: return (id, frame, fileDragGeneration)
++        default: return nil
++        }
++    }
+     private var fps = 60
+     /// The last location read (the real pointer's or the scripted one's), to tell a read that moved.
+     private var lastRead: CGPoint?
+@@ -135,6 +147,7 @@
+     /// A regular-mode window's state is re-read at once (off this thread).
+     func setGeometry(_ g: Geometry?, fps: Int) {
+         lock.lock()
++        if geometry != g { fileDragGeneration &+= 1 }
+         geometry = g
+         self.fps = max(1, fps)
+         var reread: CGWindowID?
+diff --git a/Sources/SillHost/StreamCoordinator.swift b/Sources/SillHost/StreamCoordinator.swift
+--- a/Sources/SillHost/StreamCoordinator.swift
++++ b/Sources/SillHost/StreamCoordinator.swift
+@@ -674,11 +674,15 @@
+         clipboard = HostClipboard(server: server, enabled: config.shareClipboard, images: config.shareClipboardImages,
+                                   launchID: launch, synthetic: synthetic)
+         let fileServer = server
++        let filePointer = pointer
+         files = FileHub(gate: SessionLock.shared.gate, folder: fileHooks.folder ?? Self.filesFolder(config),
+                         testLog: fileHooks.log, testFree: fileHooks.free,
+                         send: { t, c in fileServer.sendFileMessage(t, to: c) },
+                         sendPart: { data, c in fileServer.sendFilePart(data, to: c) },
+-                        lastInput: { c in fileServer.lastInput(from: ObjectIdentifier(c)) })
++                        lastInput: { c in fileServer.lastInput(from: ObjectIdentifier(c)) },
++                        selectedSource: {
++                            filePointer.fileDragSource().map { FinderFileDrag.Source(windowID: $0.windowID, frame: $0.frame, generation: $0.generation) }
++                        })
+         let hook = Self.testMenuHook(synthetic: synthetic)
+         testMenuPID = hook.pid
+         testMenuLine = hook.line
+@@ -6084,6 +6088,7 @@
+         // off console either (LockPolicy.list).
+         // 2 where the host also gives files to a device that asks (filesGives).
+         if filesIdentity { list.files = target.shareFiles ? (filesGives ? FilePolicy.gives : FilePolicy.takes) : 0 }
++        if filesIdentity && target.shareFiles && lockAllowed.pointer { list.filesDrag = 1 }
+         let stops = catalog.desktopCandidates
+         if !synthetic || catalog.testDisplays != nil, stops.count > 1 {
+             list.desktopDisplays = stops.count
+diff --git a/Sources/SillHost/TitlebarHitTest.swift b/Sources/SillHost/TitlebarHitTest.swift
+--- a/Sources/SillHost/TitlebarHitTest.swift
++++ b/Sources/SillHost/TitlebarHitTest.swift
+@@ -1,4 +1,5 @@
+ import ApplicationServices
++import AppKit
+ import CoreGraphics
+ import Foundation
+ 
+@@ -60,6 +61,8 @@
+               let hit = found else { return nil }
+         var current = hit
+         var classification: String?
++        var selectedFile = false
++        let finder = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.finder"
+         var window: AXUIElement?
+         // Inspect only the hit and a bounded parent chain. Never enumerate the app's contents.
+         for _ in 0..<12 {
+@@ -69,6 +72,7 @@
+             guard AXUIElementGetPid(current, &owner) == .success, owner == pid,
+                   let role = attribute(current, "AXRole") as? String else { return nil }
+             if role == "AXWindow" { window = current; break }
++            if finder, FinderFileDrag.selectedItemURL(current) != nil { selectedFile = true }
+             if ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role) {
+                 classification = "text"
+             } else if classification == nil && ["AXButton", "AXPopUpButton", "AXMenuButton", "AXCheckBox",
+@@ -81,6 +85,7 @@
+         }
+         guard let window, let windowFrame = frame(window), sameFrame(windowFrame, request.frame),
+               ProcessInfo.processInfo.systemUptime - started < 0.12 else { return nil }
++        if selectedFile { return "file" }
+         if let classification { return classification }
+         // A toolbar or window container does not establish a draggable area. Only the window's
+         // own static title element, hit directly and exposing no actions, confirms background.
+diff --git a/Sources/StreamProtocol/Files.swift b/Sources/StreamProtocol/Files.swift
+--- a/Sources/StreamProtocol/Files.swift
++++ b/Sources/StreamProtocol/Files.swift
+@@ -100,6 +100,16 @@
+         public init(x: Double, y: Double) { self.x = x; self.y = y }
+     }
+ 
++    /// Optional selected source identity for a drop, verified against the current streamed source.
++    public var dropWindowID: UInt32?
++    public struct DragFrom: Codable, Hashable, Sendable {
++        public var windowID: UInt32
++        public var x: Double
++        public var y: Double
++        public init(windowID: UInt32, x: Double, y: Double) { self.windowID = windowID; self.x = x; self.y = y }
++    }
++    /// An explicit drag of the selected Finder item at this point. No paths are accepted.
++    public var dragFrom: DragFrom?
+     public var op: String
+     /// Random, chosen by whoever offers (for a pick, by the device; the Mac's offer answers with it).
+     public var transfer: UInt32?
+diff --git a/Sources/StreamProtocol/Switcher.swift b/Sources/StreamProtocol/Switcher.swift
+--- a/Sources/StreamProtocol/Switcher.swift
++++ b/Sources/StreamProtocol/Switcher.swift
+@@ -131,6 +131,8 @@
+     /// another user is on its screen (LockPolicy.list, as `clipboard`). An Int, as `clipboard`: #66's and
+     /// #189's `fileDrop: Bool?` is not used. Set after the initializer, as `keyRepeat`.
+     public var files: Int?
++    /// Optional verified Finder folder copy and explicit selected-item drag requests.
++    public var filesDrag: Int?
+ 
+     /// Whether this host takes an Apple Pencil as a pen (kind 45, Pen.swift): 1 is `PenInput`'s six
+     /// phases, posted with a tablet pen's pressure and tilt. Nil from every host before

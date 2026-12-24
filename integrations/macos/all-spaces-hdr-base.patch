@@ -1,0 +1,438 @@
+diff --git a/Sources/SillHost/StreamCoordinator.swift b/Sources/SillHost/StreamCoordinator.swift
+index 1e87b18..b3c568b 100644
+--- a/Sources/SillHost/StreamCoordinator.swift
++++ b/Sources/SillHost/StreamCoordinator.swift
+@@ -566,7 +566,10 @@ package final class StreamCoordinator {
+         let desktopFail = Self.desktopFailHook(synthetic: synthetic, environment: env)
+         let displaysHook = DesktopDisplaysHook.read(testHost: DoorPolicy.isTestHost(advertises: !synthetic, bundled: !testHooks),
+                                                     environment: env)
+-        pointer = PointerWatch(synthetic: synthetic, path: path.path)
++        let titlebarHitTest = TitlebarHitTest()
++        pointer = PointerWatch(synthetic: synthetic, path: path.path, readTitlebar: { id, rect, point in
++            titlebarHitTest.sample(windowID: id, frame: rect, point: point)
++        })
+         softwareOnly = software.on
+         let userActive = DisplayWake.userActive(environment: env, testHost: synthetic)
+         displayActivity = DisplayActivity(remote: userActive.remote)
+@@ -2361,7 +2364,9 @@ package final class StreamCoordinator {
+             return desktopFrame.map { .rect($0) }
+         case .window(let id):
+             guard !synthetic else { return nil }
+-            if virtualDisplay, stage.isStaged, let onScreen = stage.captureRectOnScreen { return .rect(onScreen) }
++            if virtualDisplay, stage.isStaged, let onScreen = stage.captureRectOnScreen {
++                return stage.placement?.windowID == id ? .stagedWindow(id, onScreen) : .rect(onScreen)
++            }
+             return currentSourceRect().map { .window(id, $0) }
+         }
+     }
+@@ -5623,6 +5628,7 @@ package final class StreamCoordinator {
+                               gestures: TrackpadGesture.generation, clipboard: clipboard.advertised)
+         // This host repeats a device's held key (KeyRepeat), so a device sends it a hardware keyboard's
+         // characters as keys.
++        list.focusedWindowID = lockReading.locked ? nil : catalog.focusedWindowID
+         list.keyRepeat = KeyRepeat.generation
+         // The Desktop's stops (DesktopDisplays), with two or more: a device's button reads "Desktop 2" and
+         // steps with kind 47, and VoiceOver names the stop. None from a synthetic host, whose Desktop is the
+diff --git a/Sources/SillHost/WindowCatalog.swift b/Sources/SillHost/WindowCatalog.swift
+index 0f58152..fd188c9 100644
+--- a/Sources/SillHost/WindowCatalog.swift
++++ b/Sources/SillHost/WindowCatalog.swift
+@@ -21,6 +21,7 @@ import StreamProtocol
+ final class WindowCatalog {
+     private(set) var windows: [SCWindow] = []
+     private(set) var infos: [WindowInfo] = []
++    private(set) var focusedWindowID: CGWindowID?
+     private(set) var display: SCDisplay?
+     /// Sill's fallback display exists and is not being released: the Desktop's display is it, before a real one, so
+     /// the Desktop stays on it through a real screen's two seconds (HeadlessDesktopPolicy.Watch) and moves once, when
+@@ -421,12 +422,13 @@ final class WindowCatalog {
+         refreshSeq += 1
+         let seq = refreshSeq
+         guard !Self.screenless else { return }      // TEST ONLY: ScreenCaptureKit never asked
+-        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) else { return }
++        let onlyOnScreen = !UserDefaults.standard.bool(forKey: "SillIncludeOtherSpaces")
++        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: onlyOnScreen) else { return }
+         // An app's own windows only (CatalogWindows): no widgets, wallpaper or backstop, nothing of
+         // Sill's, and no helper's window (LayerProbeParent, macOS's own interface, a tool's overlay).
+         let plain = content.windows.map(Self.plain)
+         var visible = zip(content.windows, plain).filter { CatalogWindows.lists($1, ownPID: Self.ownPID) }.map(\.0)
+-        let currentTabs = visible.map(Self.tab)
++        let currentTabs = visible.filter(\.isOnScreen).map(Self.tab)
+         let onScreen = Set(currentTabs.map(\.id))
+         let swaps = CatalogWindows.tabSwaps(from: lastTabs, to: currentTabs)
+         // The staged window, if the on-screen list dropped it without another tab of its window taking its
+@@ -455,7 +457,7 @@ final class WindowCatalog {
+         tabSwaps = CatalogWindows.mergedSwaps(existing: tabSwaps, next: swaps, onScreen: onScreen, streaming: activeWindowID)
+         for line in CatalogWindows.leftOutLines(plain, ownPID: Self.ownPID, named: &leftOutNamed) { print(line) }
+         if let pinned, !visible.contains(where: { $0.windowID == pinned.windowID }) { visible.append(pinned) }
+-        lastTabs = visible.map(Self.tab)
++        lastTabs = currentTabs + (pinned.map { [Self.tab($0)] } ?? [])
+         // The system's order is not front-to-back and shuffles between polls. The brief wants a
+         // fixed order in the bar, so keep first-seen order (a native tab taking its previous tab's
+         // slot, #366) and append newcomers.
+@@ -472,7 +474,17 @@ final class WindowCatalog {
+         windows = ordered
+         Stats.shared.windowCount = ordered.count
+         for w in ordered { announceIconIfNeeded(for: w.owningApplication) }
+-        if newInfos != infos {
++        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
++        let candidates = Set(ordered.filter { $0.isOnScreen && $0.owningApplication?.processID == frontPID }.map(\.windowID))
++        let focused: CGWindowID?
++        if !candidates.isEmpty,
++           let frontToBack = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
++            focused = frontToBack.lazy.compactMap { $0[kCGWindowNumber as String] as? CGWindowID }.first { candidates.contains($0) }
++        } else {
++            focused = nil
++        }
++        if newInfos != infos || focused != focusedWindowID {
++            focusedWindowID = focused
+             infos = newInfos
+             onWindowsChanged?(newInfos)
+         }
+diff --git a/Sources/SillMenuBar/SettingsPanes.swift b/Sources/SillMenuBar/SettingsPanes.swift
+index c1ec10b..b4a8cf9 100644
+--- a/Sources/SillMenuBar/SettingsPanes.swift
++++ b/Sources/SillMenuBar/SettingsPanes.swift
+@@ -513,6 +513,7 @@ private struct StreamingPane: View {
+ // MARK: Virtual Display
+ 
+ private struct VirtualDisplayPane: View {
++    @AppStorage("SillIncludeOtherSpaces") private var includeOtherSpaces = false
+     let model: AppModel
+     @Bindable var settings: HostSettings
+     /// The previews' status in place of the host's (DebugHooks).
+@@ -522,6 +523,11 @@ private struct VirtualDisplayPane: View {
+     var body: some View {
+         let snapshot = previewStatus ?? model.coordinator?.status.snapshot ?? HostStatusSnapshot()
+         Form {
++            Section {
++                Toggle("Include windows from other Spaces", isOn: $includeOtherSpaces)
++            } footer: {
++                Footnote("List shareable app windows from other desktops and Stage Manager sets on paired devices. macOS determines which windows are available.")
++            }
+             Section {
+                 Toggle("Stream from a virtual display", isOn: $settings.config.virtualDisplay)
+             } footer: {
+diff --git a/Sources/StreamProtocol/Switcher.swift b/Sources/StreamProtocol/Switcher.swift
+index 6633327..83e0b95 100644
+--- a/Sources/StreamProtocol/Switcher.swift
++++ b/Sources/StreamProtocol/Switcher.swift
+@@ -35,6 +35,7 @@ public struct WindowList: Codable {
+     public var macName: String
+     public var windows: [WindowInfo]
+     public var active: StreamSource
++    public var focusedWindowID: UInt32?
+     /// Random, picked once per launch of the host and the same in every list to every device: two
+     /// connections whose lists carry the same one reach the same running host. A name cannot tell
+     /// that (two Macs can share one, and mDNS renames neither when they share no link), and a
+diff --git a/Sources/SillHost/PointerWatch.swift b/Sources/SillHost/PointerWatch.swift
+index dab06d8..082a6ac 100644
+--- a/Sources/SillHost/PointerWatch.swift
++++ b/Sources/SillHost/PointerWatch.swift
+@@ -28,6 +28,8 @@ final class PointerWatch: @unchecked Sendable {   // every stored var is under `
+         /// A rectangle that holds while the source streams: the Desktop's display, a window staged
+         /// on the virtual display (its crop, or its full-screen band), the test pattern.
+         case rect(CGRect)
++        /// A staged capture keeps its crop coordinates. Hit metadata requires a matching live frame.
++        case stagedWindow(CGWindowID, CGRect)
+         /// A window in regular mode, where the pointer really moves over it: its bounds as the
+         /// coordinator last read them, re-read here (`rereadAfterMove`, `rereadAnyway`); inside
+         /// also needs it on screen (not minimized, not on another Space).
+@@ -52,12 +54,19 @@ final class PointerWatch: @unchecked Sendable {   // every stored var is under `
+         /// at the stream's frame rate while it is over the source and a device is sent it
+         /// (`samplerInterval`).
+         let moving: Bool
++        var windowID: UInt32? = nil
++        var titlebarHit: String? = nil
+ 
+         /// The kind 26 for the device `client`, whose input messages the host has read `seen` of:
+         /// nil while it drives the pointer (it is sent nothing then); x and y only while inside.
+-        func report(for client: ObjectIdentifier, seen: Int) -> MacPointer? {
+-            guard controller != .client(client) else { return nil }
+-            return inside ? MacPointer(x: x, y: y, inside: true, seen: seen) : MacPointer(inside: false, seen: seen)
++        func report(for client: ObjectIdentifier, seen: Int, titlebarHitTest: Bool = false) -> MacPointer? {
++            guard titlebarHitTest || controller != .client(client) else { return nil }
++            var report = inside ? MacPointer(x: x, y: y, inside: true, seen: seen) : MacPointer(inside: false, seen: seen)
++            if titlebarHitTest && inside {
++                report.windowID = windowID
++                report.titlebarHit = titlebarHit
++            }
++            return report
+         }
+     }
+ 
+@@ -73,6 +82,7 @@ final class PointerWatch: @unchecked Sendable {   // every stored var is under `
+     private let path: TestPointerPath?
+     private let readLocation: () -> CGPoint?
+     private let readWindow: (CGWindowID) -> WindowState?
++    private let readTitlebar: ((CGWindowID, CGRect, CGPoint) -> String?)?
+     private let clock: () -> Double
+     private let rereadQueue = DispatchQueue(label: "sill.pointer", qos: .utility)
+ 
+@@ -102,11 +112,13 @@ final class PointerWatch: @unchecked Sendable {   // every stored var is under `
+          readLocation: @escaping () -> CGPoint? = PointerWatch.pointerLocation,
+          readWindow: @escaping (CGWindowID) -> WindowState? = PointerWatch.windowState(of:),
+          clock: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime },
+-         rereadAfterMove: Double = 0.1, rereadAnyway: Double = 2) {
++         rereadAfterMove: Double = 0.1, rereadAnyway: Double = 2,
++         readTitlebar: ((CGWindowID, CGRect, CGPoint) -> String?)? = nil) {
+         self.synthetic = synthetic
+         self.path = synthetic ? path : nil
+         self.readLocation = readLocation
+         self.readWindow = readWindow
++        self.readTitlebar = readTitlebar
+         self.clock = clock
+         self.rereadAfterMove = rereadAfterMove
+         self.rereadAnyway = rereadAnyway
+@@ -196,7 +208,7 @@ final class PointerWatch: @unchecked Sendable {   // every stored var is under `
+     /// pointer, since the re-read places the pointer for those that are sent it: a device driving
+     /// alone moves it at every input and is sent nothing. The re-read every `rereadAnyway` seconds
+     /// runs whoever is there.
+-    func sample(devices: [ObjectIdentifier]) -> Reading? {
++    func sample(devices: [ObjectIdentifier], titlebarHitTest: Bool = false) -> Reading? {
+         lock.lock()
+         guard let geometry else { lock.unlock(); return nil }
+         let now = clock()
+@@ -213,11 +225,16 @@ final class PointerWatch: @unchecked Sendable {   // every stored var is under `
+         let watched = devices.contains { control.controller != .client($0) }
+         var rect: CGRect
+         var onScreen = true
++        var sourceWindowID: CGWindowID?
+         var reread: CGWindowID?
+         switch geometry {
+         case .rect(let r):
+             rect = r
++        case .stagedWindow(let id, let r):
++            sourceWindowID = id
++            rect = r
+         case .window(let id, let r):
++            sourceWindowID = id
+             rect = r
+             if let w = window, w.id == id { rect = w.state.bounds; onScreen = w.state.onScreen }
+             let since = now - rereadStartedAt
+@@ -226,11 +243,15 @@ final class PointerWatch: @unchecked Sendable {   // every stored var is under `
+             }
+         }
+         let f = PointerControl.fraction(of: p, in: rect)
+-        let reading = Reading(x: f.x, y: f.y, inside: f.inside && onScreen, controller: control.controller,
++        var reading = Reading(x: f.x, y: f.y, inside: f.inside && onScreen, controller: control.controller,
+                               moving: control.isMoving(now: now))
+         lock.unlock()
+         if let reread { dispatchReread(reread) }
+         if handedOver { Stats.shared.bump("ptr.mac") }
++        if titlebarHitTest, !synthetic, reading.inside, let id = sourceWindowID {
++            reading.windowID = id
++            reading.titlebarHit = readTitlebar?(id, rect, p)
++        }
+         return reading
+     }
+ 
+diff --git a/Sources/SillHost/StreamServer.swift b/Sources/SillHost/StreamServer.swift
+index 6377594..20066f1 100644
+--- a/Sources/SillHost/StreamServer.swift
++++ b/Sources/SillHost/StreamServer.swift
+@@ -140,6 +140,8 @@ final class StreamServer {
+         /// The last kind 26 sent to it; nil also while it drives the pointer, so the next one goes out
+         /// whatever it says.
+         var lastPointer: MacPointer?
++        var titlebarHitTest = false
++        var lastTitlebarReportAt = -Double.infinity
+         /// The codec of the Mac's sound it gets, from its hello (`AudioCodec.choose`); nil for a device
+         /// that plays none (every device before 2026-09-27, a test client without --audio), which is
+         /// sent no kind 43.
+@@ -322,19 +324,22 @@ final class StreamServer {
+             return []
+         }
+         let ready = clients.compactMap { $0.value.connection.state == .ready ? $0.key : nil }
+-        guard let watch = pointerWatch, let reading = watch.sample(devices: ready) else {
++        let titlebarHitTest = clients.values.contains { $0.connection.state == .ready && $0.titlebarHitTest }
++        guard let watch = pointerWatch, let reading = watch.sample(devices: ready, titlebarHitTest: titlebarHitTest) else {
+             setPointerSampler(interval: nil)
+             return []
+         }
+         var sent = Set<ObjectIdentifier>()
+         var watched = false
+         for (id, client) in clients where client.connection.state == .ready {
+-            guard let report = reading.report(for: id, seen: client.inputsRead) else {
++            guard let report = reading.report(for: id, seen: client.inputsRead, titlebarHitTest: client.titlebarHitTest) else {
+                 client.lastPointer = nil
+                 continue
+             }
+             watched = true
+-            guard report != client.lastPointer else { continue }
++            // Opted-in viewers need a recent result even when the pointer is still.
++            guard report != client.lastPointer || (client.titlebarHitTest && now - client.lastTitlebarReportAt >= 0.1) else { continue }
++            client.lastTitlebarReportAt = now
+             client.lastPointer = report
+             let data = StreamMessage(kind: .macPointer, timestamp: now, isKeyframe: false, payload: Wire.encode(report)).serialized()
+             client.connection.send(content: data, completion: .contentProcessed { _ in })   // not counted as inflight
+@@ -1554,6 +1559,10 @@ final class StreamServer {
+                     client.inputsRead += 1
+                     self.pointerWatch?.inputArrived(from: ObjectIdentifier(c), movesPointer: PointerControl.movesPointer(payload: payload))
+                 }
++                if header.kind == .viewport, let viewport = Wire.decode(Viewport.self, from: payload),
++                   ViewportBounds.refusal(viewport) == nil {
++                    client.titlebarHitTest = viewport.titlebarHitTest == true
++                }
+                 if header.kind == .ping {
+                     // Echo straight back from the network queue: the round trip should measure the
+                     // network and nothing else.
+diff --git a/Sources/StreamProtocol/Pointer.swift b/Sources/StreamProtocol/Pointer.swift
+index 1bbecef..31a3782 100644
+--- a/Sources/StreamProtocol/Pointer.swift
++++ b/Sources/StreamProtocol/Pointer.swift
+@@ -27,6 +27,10 @@ public struct MacPointer: Codable, Hashable, Sendable {
+     /// device that has sent more on the connection since drops it: it was built before the host read
+     /// that device's latest input (§3.3). Nil counts as 0.
+     public var seen: Int?
++    /// Optional role-only titlebar metadata, sent only after viewport opt-in. Missing means unknown.
++    /// The window and normalized point must match the current source before a viewer uses it.
++    public var windowID: UInt32?
++    public var titlebarHit: String?
+ 
+     public init(x: Double? = nil, y: Double? = nil, inside: Bool? = nil, seen: Int? = nil) {
+         self.x = x; self.y = y; self.inside = inside; self.seen = seen
+diff --git a/Sources/StreamProtocol/Viewport.swift b/Sources/StreamProtocol/Viewport.swift
+index f5707da..69ea5d3 100644
+--- a/Sources/StreamProtocol/Viewport.swift
++++ b/Sources/StreamProtocol/Viewport.swift
+@@ -35,6 +35,8 @@ public struct Viewport: Codable, Hashable {
+     /// (the 800-point floor). An older host skips the key; a host never refuses a viewport for it (`ViewportBounds.screen`
+     /// takes one within its bounds, else none), and a device holds it (`held`).
+     public var screen: ViewportScreen?
++    /// Requests optional role-only titlebar hit metadata in kind 26. Older hosts ignore this key.
++    public var titlebarHitTest: Bool?
+ 
+     public init(width: Double, height: Double, scale: Double?, localCursor: Bool? = nil, fps: Int? = nil,
+                 room: ViewportRoom? = nil, screen: ViewportScreen? = nil) {
+diff --git a/Sources/SillHost/TitlebarHitTest.swift b/Sources/SillHost/TitlebarHitTest.swift
+new file mode 100644
+--- /dev/null
++++ b/Sources/SillHost/TitlebarHitTest.swift
+@@ -0,0 +1,126 @@
++import ApplicationServices
++import CoreGraphics
++import Foundation
++
++/// Optional role-only pointer metadata. All Accessibility IPC runs on a utility queue.
++/// Missing permission, unknown roles, covered windows and old samples produce no classification.
++final class TitlebarHitTest: @unchecked Sendable {
++    private struct Request: Equatable {
++        let windowID: CGWindowID
++        let frame: CGRect
++        let point: CGPoint
++    }
++    private let queue = DispatchQueue(label: "sill.titlebar-hit", qos: .utility)
++    private let lock = NSLock()
++    private var running = false
++    private var started = -Double.infinity
++    private var cached: (request: Request, at: Double, hit: String?)?
++
++    /// Called only for clients that opt in, and only for a selected window source.
++    /// An exact point and frame match prevents a delayed result being reused after a move.
++    func sample(windowID: CGWindowID, frame: CGRect, point: CGPoint) -> String? {
++        let request = Request(windowID: windowID, frame: frame, point: point)
++        let now = ProcessInfo.processInfo.systemUptime
++        lock.lock()
++        let result = cached.flatMap { $0.request == request && now - $0.at < 0.15 ? $0.hit : nil }
++        let schedule = !running && now - started >= 0.1
++        if schedule { running = true; started = now }
++        lock.unlock()
++        if schedule {
++            queue.async { [self] in
++                let hit = Self.read(request, started: now)
++                lock.lock()
++                cached = (request, now, hit)
++                running = false
++                lock.unlock()
++            }
++        }
++        return result
++    }
++
++    private static func read(_ request: Request, started: Double) -> String? {
++        // This check never requests permission or activates another application.
++        guard ProcessInfo.processInfo.systemUptime - started < 0.12,
++              AXIsProcessTrusted(), request.frame.contains(request.point),
++              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
++                as? [[String: Any]] else { return nil }
++        // The first window at the point must be the selected source, including overlays and menus.
++        // CGEvent, window server bounds and Accessibility all use global top-left desktop points.
++        guard let top = list.first(where: { info in
++            guard let bounds = bounds(info) else { return false }
++            return bounds.contains(request.point) && (info[kCGWindowAlpha as String] as? Double ?? 1) > 0
++        }), top[kCGWindowNumber as String] as? CGWindowID == request.windowID,
++           let pid = top[kCGWindowOwnerPID as String] as? pid_t,
++           let currentFrame = bounds(top), sameFrame(currentFrame, request.frame) else { return nil }
++
++        let app = AXUIElementCreateApplication(pid)
++        AXUIElementSetMessagingTimeout(app, 0.02)
++        var found: AXUIElement?
++        guard AXUIElementCopyElementAtPosition(app, Float(request.point.x), Float(request.point.y), &found) == .success,
++              let hit = found else { return nil }
++        var current = hit
++        var classification: String?
++        var window: AXUIElement?
++        // Inspect only the hit and a bounded parent chain. Never enumerate the app's contents.
++        for _ in 0..<12 {
++            guard ProcessInfo.processInfo.systemUptime - started < 0.12 else { return nil }
++            AXUIElementSetMessagingTimeout(current, 0.02)
++            var owner: pid_t = 0
++            guard AXUIElementGetPid(current, &owner) == .success, owner == pid,
++                  let role = attribute(current, "AXRole") as? String else { return nil }
++            if role == "AXWindow" { window = current; break }
++            if ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role) {
++                classification = "text"
++            } else if classification == nil && ["AXButton", "AXPopUpButton", "AXMenuButton", "AXCheckBox",
++                "AXRadioButton", "AXSlider", "AXIncrementor", "AXList", "AXTable", "AXOutline",
++                "AXMenu", "AXMenuItem", "AXTabGroup", "AXLink"].contains(role) {
++                classification = "control"
++            }
++            guard let parent = element(attribute(current, "AXParent")), !CFEqual(parent, current) else { return nil }
++            current = parent
++        }
++        guard let window, let windowFrame = frame(window), sameFrame(windowFrame, request.frame),
++              ProcessInfo.processInfo.systemUptime - started < 0.12 else { return nil }
++        if let classification { return classification }
++        // A toolbar or window container does not establish a draggable area. Only the window's
++        // own static title element, hit directly and exposing no actions, confirms background.
++        guard attribute(window, "AXSubrole") as? String == "AXStandardWindow",
++              let title = element(attribute(window, "AXTitleUIElement")), CFEqual(hit, title),
++              attribute(hit, "AXRole") as? String == "AXStaticText",
++              let titleFrame = frame(hit), titleFrame.contains(request.point) else { return nil }
++        var actions: CFArray?
++        var movable = DarwinBoolean(false)
++        guard AXUIElementCopyActionNames(hit, &actions) == .success, let actions,
++              CFArrayGetCount(actions) == 0,
++              AXUIElementIsAttributeSettable(window, "AXPosition" as CFString, &movable) == .success,
++              movable.boolValue,
++              ProcessInfo.processInfo.systemUptime - started < 0.12 else { return nil }
++        return "background"
++    }
++
++    private static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
++        var value: CFTypeRef?
++        return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
++    }
++    private static func element(_ value: CFTypeRef?) -> AXUIElement? {
++        guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
++        return (value as! AXUIElement)
++    }
++    private static func frame(_ element: AXUIElement) -> CGRect? {
++        guard let position = attribute(element, "AXPosition"), CFGetTypeID(position) == AXValueGetTypeID(),
++              let size = attribute(element, "AXSize"), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
++        var point = CGPoint.zero
++        var dimensions = CGSize.zero
++        guard AXValueGetValue(position as! AXValue, .cgPoint, &point),
++              AXValueGetValue(size as! AXValue, .cgSize, &dimensions) else { return nil }
++        return CGRect(origin: point, size: dimensions)
++    }
++    private static func bounds(_ info: [String: Any]) -> CGRect? {
++        guard let value = info[kCGWindowBounds as String] as? NSDictionary else { return nil }
++        return CGRect(dictionaryRepresentation: value as CFDictionary)
++    }
++    private static func sameFrame(_ a: CGRect, _ b: CGRect) -> Bool {
++        abs(a.minX - b.minX) <= 0.5 && abs(a.minY - b.minY) <= 0.5 &&
++            abs(a.width - b.width) <= 0.5 && abs(a.height - b.height) <= 0.5
++    }
++}
