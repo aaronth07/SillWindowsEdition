@@ -4,9 +4,9 @@ Use a Mac app alongside your Windows apps. Snap it to the edge of the screen, re
 
 **[Download Sill for Windows 1.1.0](https://github.com/aaronth07/SillWindowsEdition/releases/download/v1.1.0/Sill-Windows-1.1.0-win-x64.zip)** · Windows 11 x64 · [Release notes and checksum](https://github.com/aaronth07/SillWindowsEdition/releases/tag/v1.1.0)
 
-![Sill viewer with three window previews and a sample notebook open](docs/screenshots/viewer.png)
+![Sill for Windows showing a sample San Francisco forecast in Weather beneath three window previews](docs/screenshots/viewer.png)
 
-The screenshots show the Windows app with a sample document and computer names. [Home](docs/screenshots/computers.png) · [Viewer](docs/screenshots/viewer.png) · [Seamless app](docs/screenshots/seamless.png)
+The Windows viewer shows a simulated Weather window. [Home](docs/screenshots/computers.png) · [Viewer](docs/screenshots/viewer.png) · [Seamless app](docs/screenshots/seamless.png)
 
 _Disclaimer: this project is not affiliated with the official Sill repo in any way._
 
